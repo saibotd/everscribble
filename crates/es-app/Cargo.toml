@@ -1,0 +1,17 @@
+[package]
+name = "es-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "everscribble"
+path = "src/main.rs"
+
+[dependencies]
+es-core.workspace = true
+es-io.workspace = true
+es-store.workspace = true
+gtk4.workspace = true
+kurbo.workspace = true
+rstar.workspace = true

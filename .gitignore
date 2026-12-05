@@ -1,0 +1,9 @@
+/target
+*.db
+*.db-wal
+*.db-shm
+*.escr
+*.escr-wal
+*.escr-shm
+*.escr.saving
+.DS_Store

@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/es-core",
+    "crates/es-store",
+    "crates/es-io",
+    "crates/es-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "ISC"
+authors = ["Everscribble Contributors"]
+
+[workspace.dependencies]
+es-core = { path = "crates/es-core" }
+es-store = { path = "crates/es-store" }
+es-io = { path = "crates/es-io" }
+
+base64 = "0.22"
+blake3 = "1"
+directories = "6"
+gtk4 = { version = "0.10", features = ["v4_14"] }
+i_overlay = "9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+kurbo = "0.13"
+postcard = { version = "1", features = ["alloc"] }
+resvg = "0.50"
+rstar = "0.14"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

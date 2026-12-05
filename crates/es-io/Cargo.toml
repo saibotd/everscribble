@@ -1,0 +1,14 @@
+[package]
+name = "es-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+es-core.workspace = true
+image.workspace = true
+kurbo.workspace = true
+resvg.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "es-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+i_overlay.workspace = true
+kurbo.workspace = true
+rstar.workspace = true
+serde.workspace = true

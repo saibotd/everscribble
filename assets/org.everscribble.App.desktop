@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Everscribble
+GenericName=Infinite Vector Drawing Canvas
+Comment=Draw 2D vector art on an infinite canvas with a graphics tablet
+Exec=everscribble %f
+Icon=org.everscribble.App
+Terminal=false
+Categories=Graphics;2DGraphics;VectorGraphics;
+MimeType=application/x-everscribble;
+StartupWMClass=org.everscribble.App
