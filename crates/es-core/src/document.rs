@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::color::{Color, PAPER_BG, WHITE_BG};
+use crate::color::{Color, MUTED_BG, PAPER_BG, WHITE_BG};
 use crate::element::Aabb;
 use crate::stroke::ToolKind;
 
@@ -49,20 +49,30 @@ pub enum SidebarTab {
 }
 
 /// Per-document flat background color tone (no artificial texture overlay).
+/// Note: Variant order keeps `Paper = 0`, `White = 1` so earlier `.escr` files
+/// remain safely deserializable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum BackgroundStyle {
     #[default]
     Paper,
     White,
+    Muted,
+    Custom(Color),
 }
 
 impl BackgroundStyle {
-    pub const ALL: [BackgroundStyle; 2] = [BackgroundStyle::Paper, BackgroundStyle::White];
+    pub const PRESETS: [BackgroundStyle; 3] = [
+        BackgroundStyle::Paper,
+        BackgroundStyle::White,
+        BackgroundStyle::Muted,
+    ];
 
-    pub fn label(self) -> &'static str {
+    pub fn label(self) -> String {
         match self {
-            BackgroundStyle::Paper => "Warm Paper",
-            BackgroundStyle::White => "Pure White",
+            BackgroundStyle::Paper => "Warm Paper".to_string(),
+            BackgroundStyle::White => "Pure White".to_string(),
+            BackgroundStyle::Muted => "Muted".to_string(),
+            BackgroundStyle::Custom(c) => format!("Custom ({})", c.to_hex_rgb()),
         }
     }
 
@@ -70,7 +80,13 @@ impl BackgroundStyle {
         match self {
             BackgroundStyle::Paper => PAPER_BG,
             BackgroundStyle::White => WHITE_BG,
+            BackgroundStyle::Muted => MUTED_BG,
+            BackgroundStyle::Custom(c) => c.with_alpha(255),
         }
+    }
+
+    pub fn is_dark(self) -> bool {
+        self.base_color().is_dark()
     }
 }
 
@@ -163,5 +179,22 @@ mod tests {
         assert!(a.visible);
         assert!(a.include_partial);
         assert!(a.last_export_path.is_none());
+    }
+
+    #[test]
+    fn background_styles_report_expected_colors_and_darkness() {
+        assert!(!BackgroundStyle::Paper.is_dark());
+        assert!(!BackgroundStyle::White.is_dark());
+        assert!(!BackgroundStyle::Muted.is_dark());
+        assert_eq!(BackgroundStyle::Muted.base_color(), MUTED_BG);
+        assert_eq!(BackgroundStyle::Muted.label(), "Muted");
+
+        let custom_dark = BackgroundStyle::Custom(Color::rgb(0x10, 0x20, 0x30));
+        assert!(custom_dark.is_dark());
+        assert_eq!(custom_dark.label(), "Custom (#102030)");
+
+        let custom_light = BackgroundStyle::Custom(Color::rgb(0xE8, 0xF4, 0xEA));
+        assert!(!custom_light.is_dark());
+        assert_eq!(custom_light.base_color(), Color::rgb(0xE8, 0xF4, 0xEA));
     }
 }

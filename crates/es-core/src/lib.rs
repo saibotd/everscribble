@@ -10,7 +10,7 @@ pub mod stabilizer;
 pub mod stroke;
 
 pub use camera::Camera;
-pub use color::{Color, PAPER_BG, Palette, WHITE_BG};
+pub use color::{Color, MUTED_BG, PAPER_BG, Palette, WHITE_BG};
 pub use document::{
     AreaId, BackgroundStyle, CanvasArea, CanvasTool, DocumentSettings, ERASER_DEFAULT_WIDTH,
     ERASER_MAX_WIDTH, ERASER_MIN_WIDTH, ERASER_SIZE_PRESETS, SidebarTab,

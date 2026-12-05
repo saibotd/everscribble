@@ -319,7 +319,7 @@ pub fn open_doc_settings_dialog(
         .transient_for(parent)
         .modal(false)
         .resizable(false)
-        .default_width(340)
+        .default_width(360)
         .build();
 
     let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
@@ -335,11 +335,30 @@ pub fn open_doc_settings_dialog(
     vbox.append(&bg_title);
 
     let current_settings = state.borrow().doc_settings.clone();
+    let initial_bg_color = current_settings.background.base_color();
+    let syncing_bg = Rc::new(RefCell::new(false));
 
+    // Custom color picker + hex entry controls (kept in sync with preset toggles).
+    let custom_btn = gtk4::ToggleButton::with_label("Custom");
+    let bg_color_dialog = gtk4::ColorDialog::builder()
+        .title("Choose Canvas Background Color")
+        .with_alpha(false)
+        .build();
+    let bg_color_btn = gtk4::ColorDialogButton::new(Some(bg_color_dialog));
+    let [ir, ig, ib, _] = initial_bg_color.to_rgba_f32();
+    bg_color_btn.set_rgba(&gdk::RGBA::new(ir, ig, ib, 1.0));
+
+    let bg_hex_entry = gtk4::Entry::new();
+    bg_hex_entry.set_text(&initial_bg_color.to_hex_rgb());
+    bg_hex_entry.set_hexpand(true);
+    bg_hex_entry.set_width_chars(9);
+    bg_hex_entry.set_placeholder_text(Some("#RRGGBB"));
+
+    // Row 1: Preset buttons (Warm Paper | Pure White | Muted)
     let bg_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     let mut first_btn: Option<gtk4::ToggleButton> = None;
-    for bg in BackgroundStyle::ALL {
-        let btn = gtk4::ToggleButton::with_label(bg.label());
+    for bg in BackgroundStyle::PRESETS {
+        let btn = gtk4::ToggleButton::with_label(&bg.label());
         btn.set_hexpand(true);
         if let Some(ref first) = first_btn {
             btn.set_group(Some(first));
@@ -351,10 +370,20 @@ pub fn open_doc_settings_dialog(
         }
         let state = state.clone();
         let canvas = canvas.clone();
+        let color_btn_c = bg_color_btn.clone();
+        let hex_c = bg_hex_entry.clone();
+        let syncing_c = syncing_bg.clone();
         btn.connect_toggled(move |b| {
-            if !b.is_active() {
+            if !b.is_active() || *syncing_c.borrow() {
                 return;
             }
+            let c = bg.base_color();
+            let [r, g, bl, _] = c.to_rgba_f32();
+            *syncing_c.borrow_mut() = true;
+            color_btn_c.set_rgba(&gdk::RGBA::new(r, g, bl, 1.0));
+            hex_c.set_text(&c.to_hex_rgb());
+            *syncing_c.borrow_mut() = false;
+
             state.borrow_mut().set_background(bg);
             canvas.queue_draw();
             canvas.notify_ui();
@@ -362,6 +391,104 @@ pub fn open_doc_settings_dialog(
         bg_row.append(&btn);
     }
     vbox.append(&bg_row);
+
+    // Row 2: Custom color toggle + native GTK4 ColorDialogButton + #RRGGBB entry
+    if let Some(ref first) = first_btn {
+        custom_btn.set_group(Some(first));
+    }
+    if matches!(current_settings.background, BackgroundStyle::Custom(_)) {
+        custom_btn.set_active(true);
+    }
+
+    {
+        let state = state.clone();
+        let canvas = canvas.clone();
+        let color_btn_c = bg_color_btn.clone();
+        let syncing_c = syncing_bg.clone();
+        custom_btn.connect_toggled(move |b| {
+            if !b.is_active() || *syncing_c.borrow() {
+                return;
+            }
+            let rgba = color_btn_c.rgba();
+            let c = Color::from_rgba_f32(rgba.red(), rgba.green(), rgba.blue(), 1.0);
+            state.borrow_mut().set_background(BackgroundStyle::Custom(c));
+            canvas.queue_draw();
+            canvas.notify_ui();
+        });
+    }
+
+    {
+        let state = state.clone();
+        let canvas = canvas.clone();
+        let custom_btn_c = custom_btn.clone();
+        let hex_c = bg_hex_entry.clone();
+        let syncing_c = syncing_bg.clone();
+        bg_color_btn.connect_rgba_notify(move |btn| {
+            if *syncing_c.borrow() {
+                return;
+            }
+            let rgba = btn.rgba();
+            let c = Color::from_rgba_f32(rgba.red(), rgba.green(), rgba.blue(), 1.0);
+            *syncing_c.borrow_mut() = true;
+            hex_c.set_text(&c.to_hex_rgb());
+            custom_btn_c.set_active(true);
+            *syncing_c.borrow_mut() = false;
+
+            state.borrow_mut().set_background(BackgroundStyle::Custom(c));
+            canvas.queue_draw();
+            canvas.notify_ui();
+        });
+    }
+
+    let apply_bg_hex = {
+        let state = state.clone();
+        let canvas = canvas.clone();
+        let color_btn_c = bg_color_btn.clone();
+        let custom_btn_c = custom_btn.clone();
+        let syncing_c = syncing_bg.clone();
+        move |entry: &gtk4::Entry| {
+            if *syncing_c.borrow() {
+                return;
+            }
+            if let Some(parsed) = Color::from_hex(&entry.text()) {
+                let opaque = parsed.with_alpha(255);
+                let [r, g, b, _] = opaque.to_rgba_f32();
+                *syncing_c.borrow_mut() = true;
+                color_btn_c.set_rgba(&gdk::RGBA::new(r, g, b, 1.0));
+                entry.set_text(&opaque.to_hex_rgb());
+                custom_btn_c.set_active(true);
+                *syncing_c.borrow_mut() = false;
+
+                state
+                    .borrow_mut()
+                    .set_background(BackgroundStyle::Custom(opaque));
+                canvas.queue_draw();
+                canvas.notify_ui();
+            } else {
+                let current = state.borrow().doc_settings.background.base_color();
+                *syncing_c.borrow_mut() = true;
+                entry.set_text(&current.to_hex_rgb());
+                *syncing_c.borrow_mut() = false;
+            }
+        }
+    };
+    {
+        let apply_c = apply_bg_hex.clone();
+        bg_hex_entry.connect_activate(apply_c);
+    }
+    {
+        let apply_c = apply_bg_hex;
+        let focus_ctrl = gtk4::EventControllerFocus::new();
+        let hex_c = bg_hex_entry.clone();
+        focus_ctrl.connect_leave(move |_| apply_c(&hex_c));
+        bg_hex_entry.add_controller(focus_ctrl);
+    }
+
+    let custom_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    custom_row.append(&custom_btn);
+    custom_row.append(&bg_color_btn);
+    custom_row.append(&bg_hex_entry);
+    vbox.append(&custom_row);
 
     let bg_note = gtk4::Label::new(Some(
         "Background and grid are guides only and are never included in SVG exports.",

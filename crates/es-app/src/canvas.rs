@@ -80,6 +80,7 @@ mod imp {
                     vh,
                     settings.grid_size,
                     settings.grid_opacity,
+                    settings.background.base_color(),
                 );
             }
 
@@ -400,6 +401,7 @@ fn draw_grid(
     vh: f64,
     base_size: f64,
     opacity: f32,
+    bg_color: es_core::Color,
 ) {
     let mut minor = base_size.clamp(5.0, 200.0);
     while minor * cam.zoom < 8.0 {
@@ -442,17 +444,39 @@ fn draw_grid(
         target.line_to(vw as f32, sy);
     }
 
-    let minor_alpha = (opacity * 0.65).clamp(0.0, 1.0);
-    let major_alpha = (opacity * 1.15).clamp(0.0, 1.0);
+    let luma = bg_color.luma();
+    let (minor_rgba, major_rgba) = if luma < 128.0 {
+        let minor_alpha = (opacity * 0.38).clamp(0.0, 1.0);
+        let major_alpha = (opacity * 0.68).clamp(0.0, 1.0);
+        (
+            gdk::RGBA::new(0.72, 0.80, 0.90, minor_alpha),
+            gdk::RGBA::new(0.80, 0.88, 0.98, major_alpha),
+        )
+    } else if luma < 200.0 {
+        // Mid-tone / muted canvas: use crisp dark slate lines for clean contrast.
+        let minor_alpha = (opacity * 0.45).clamp(0.0, 1.0);
+        let major_alpha = (opacity * 0.80).clamp(0.0, 1.0);
+        (
+            gdk::RGBA::new(0.20, 0.23, 0.28, minor_alpha),
+            gdk::RGBA::new(0.14, 0.17, 0.22, major_alpha),
+        )
+    } else {
+        let minor_alpha = (opacity * 0.65).clamp(0.0, 1.0);
+        let major_alpha = (opacity * 1.15).clamp(0.0, 1.0);
+        (
+            gdk::RGBA::new(0.45, 0.56, 0.68, minor_alpha),
+            gdk::RGBA::new(0.35, 0.47, 0.60, major_alpha),
+        )
+    };
     snapshot.append_stroke(
         &minor_builder.to_path(),
         &gsk::Stroke::new(0.85),
-        &gdk::RGBA::new(0.45, 0.56, 0.68, minor_alpha),
+        &minor_rgba,
     );
     snapshot.append_stroke(
         &major_builder.to_path(),
         &gsk::Stroke::new(1.1),
-        &gdk::RGBA::new(0.35, 0.47, 0.60, major_alpha),
+        &major_rgba,
     );
 }
 

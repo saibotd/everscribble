@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const PAPER_BG: Color = Color::rgb(0xF8, 0xF5, 0xEE);
 /// Pure clean digital white background.
 pub const WHITE_BG: Color = Color::rgb(0xFF, 0xFF, 0xFF);
+/// Soft low-glare muted toned-paper background (readable with both dark and light ink).
+pub const MUTED_BG: Color = Color::rgb(0x9A, 0x98, 0x93);
 
 /// RGBA8 color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -52,6 +54,17 @@ impl Color {
             self.b as f32 / 255.0,
             self.a as f32 / 255.0,
         ]
+    }
+
+    /// Perceptual brightness in `0.0..=255.0`.
+    pub fn luma(self) -> f32 {
+        0.299 * self.r as f32 + 0.587 * self.g as f32 + 0.114 * self.b as f32
+    }
+
+    /// Returns `true` when this color has low perceptual brightness (useful for
+    /// choosing high-contrast grid lines and overlays on dark backgrounds).
+    pub fn is_dark(self) -> bool {
+        self.luma() < 128.0
     }
 
     pub fn from_rgba_f32(r: f32, g: f32, b: f32, a: f32) -> Self {

@@ -2052,6 +2052,27 @@ mod tests {
         assert!(settings.grid_enabled);
         assert_eq!(settings.sidebar_tab, SidebarTab::Timeline);
 
+        // Verify Muted and Custom background variants persist cleanly too.
+        saved
+            .save_document_settings(&DocumentSettings {
+                background: BackgroundStyle::Muted,
+                ..settings.clone()
+            })
+            .unwrap();
+        assert_eq!(
+            saved.load_document_settings().unwrap().background,
+            BackgroundStyle::Muted
+        );
+
+        let custom_bg = BackgroundStyle::Custom(Color::rgb(0x12, 0x24, 0x36));
+        saved
+            .save_document_settings(&DocumentSettings {
+                background: custom_bg,
+                ..settings
+            })
+            .unwrap();
+        assert_eq!(saved.load_document_settings().unwrap().background, custom_bg);
+
         let areas = saved.load_areas().unwrap();
         assert_eq!(areas.len(), 1);
         assert_eq!(areas[0].name, "Intro Panel");
