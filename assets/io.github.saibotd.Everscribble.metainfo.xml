@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.saibotd.Everscribble</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>ISC</project_license>
+
+  <name>Everscribble</name>
+  <summary>Draw 2D vector art on an infinite canvas</summary>
+
+  <developer id="io.github.saibotd">
+    <name>saibotd</name>
+  </developer>
+
+  <description>
+    <p>
+      Everscribble is a minimalist Linux desktop application written in Rust and
+      GTK4 for drawing 2D vector art on an infinite canvas with a graphics
+      tablet, mouse, or trackpad.
+    </p>
+    <p>Features:</p>
+    <ul>
+      <li>Infinite 64-bit vector canvas with smooth zoom-to-cursor and spatial culling</li>
+      <li>Graphics tablet support with high-frequency stylus backlog, pressure sensitivity, tilt modulation, stylus eraser tip, barrel-button panning, and touchscreen palm rejection</li>
+      <li>Expressive vector tools: Pen, Brush, Calligraphy Quill, bounded Flood Fill (with interior holes), real-life Partial Vector Eraser, and Object Selector</li>
+      <li>Self-contained SQLite .escr documents with toggleable autosave, per-document background, guide grid, custom 6-color palette, and persistent Timeline Explorer history</li>
+      <li>Named Export Areas with remembered SVG paths, transparent SVG export, and PNG, JPEG, WebP, and SVG import</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.saibotd.Everscribble.desktop</launchable>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#EFE7DA</color>
+    <color type="primary" scheme_preference="dark">#234C56</color>
+  </branding>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Infinite Warm Paper canvas with expressive vector tools and custom 6-color palette</caption>
+      <image type="source" width="1280" height="720">https://raw.githubusercontent.com/saibotd/everscribble/7a4e9c29fc68f8f8ba3da76f9f75699e4bb3d1422cade317a4573256c22dde13/docs/screenshots/01-canvas-overview.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Named Export Areas sidebar with 1-click transparent SVG re-export</caption>
+      <image type="source" width="1280" height="720">https://raw.githubusercontent.com/saibotd/everscribble/7a4e9c29fc68f8f8ba3da76f9f75699e4bb3d1422cade317a4573256c22dde13/docs/screenshots/02-export-areas.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Timeline Explorer scrubbing persistent edit history in native dark theme</caption>
+      <image type="source" width="1280" height="720">https://raw.githubusercontent.com/saibotd/everscribble/7a4e9c29fc68f8f8ba3da76f9f75699e4bb3d1422cade317a4573256c22dde13/docs/screenshots/03-timeline-dark.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Side-by-side comparison of Pen, Brush, Calligraphy Quill, Flood Fill, and Partial Vector Eraser</caption>
+      <image type="source" width="1280" height="720">https://raw.githubusercontent.com/saibotd/everscribble/7a4e9c29fc68f8f8ba3da76f9f75699e4bb3d1422cade317a4573256c22dde13/docs/screenshots/04-tools-and-grid.png</image>
+    </screenshot>
+  </screenshots>
+
+  <url type="homepage">https://github.com/saibotd/everscribble</url>
+  <url type="bugtracker">https://github.com/saibotd/everscribble/issues</url>
+  <url type="vcs-browser">https://github.com/saibotd/everscribble</url>
+
+  <provides>
+    <binary>everscribble</binary>
+    <mediatype>application/x-everscribble</mediatype>
+  </provides>
+
+  <recommends>
+    <control>pointing</control>
+    <control>tablet</control>
+    <control>keyboard</control>
+  </recommends>
+
+  <requires>
+    <display_length compare="ge">768</display_length>
+  </requires>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.1" date="2026-12-05">
+      <url type="details">https://github.com/saibotd/everscribble/releases/tag/v0.1.1</url>
+      <description>
+        <p>Flathub &amp; Flatpak readiness release:</p>
+        <ul>
+          <li>Adopted verified reverse-DNS App ID (io.github.saibotd.Everscribble) and added AppStream MetaInfo metadata</li>
+          <li>Made atomic .escr saving compatible with Flatpak xdg-document-portal mounts</li>
+          <li>Added Flathub manifest and vendored offline Cargo sources</li>
+        </ul>
+      </description>
+    </release>
+    <release version="0.1.0" date="2026-12-05">
+      <url type="details">https://github.com/saibotd/everscribble/releases/tag/v0.1.0</url>
+      <description>
+        <p>Initial release of Everscribble featuring an infinite 64-bit vector canvas, graphics tablet support, Pen, Brush, Calligraphy Quill, bounded Flood Fill, Partial Vector Eraser, Export Areas, Timeline Explorer, and self-contained .escr SQLite documents.</p>
+      </description>
+    </release>
+  </releases>
+</component>

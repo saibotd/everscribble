@@ -25,8 +25,8 @@ use crate::sidebar::RightSidebar;
 use crate::state::AppState;
 use crate::toolbar::ToolbarHandles;
 
-const APP_ID: &str = "org.everscribble.App";
-const APP_ICON_SVG: &[u8] = include_bytes!("../../../assets/org.everscribble.App.svg");
+const APP_ID: &str = "io.github.saibotd.Everscribble";
+const APP_ICON_SVG: &[u8] = include_bytes!("../../../assets/io.github.saibotd.Everscribble.svg");
 
 const APP_CSS: &str = r#"
 .es-menubar {

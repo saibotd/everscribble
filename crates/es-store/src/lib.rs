@@ -1379,30 +1379,56 @@ fn vacuum_into_atomic(conn: &Connection, dest: &Path) -> Result<()> {
     {
         std::fs::create_dir_all(parent)?;
     }
-    // Hidden dotfile in the destination directory so POSIX rename is atomic
-    // across filesystems while remaining invisible in file managers.
+
+    // Run `VACUUM INTO` inside the local cache working directory first so
+    // SQLite never relies on POSIX locking over FUSE/portal mounts (such as
+    // Flatpak's xdg-document-portal) or network shares.
+    let stage_dir = working_dir();
+    std::fs::create_dir_all(&stage_dir)?;
+    let seq = WORKING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let staged = stage_dir.join(format!("vacuum-{}-{seq}.{DOC_EXT}", std::process::id()));
+    let _ = std::fs::remove_file(&staged);
+    let staged_str = staged.to_string_lossy().to_string();
+    if let Err(err) = conn.execute("VACUUM INTO ?1", params![staged_str]) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(err.into());
+    }
+
+    let _ = std::fs::remove_file(wal_sidecar(dest, "-wal"));
+    let _ = std::fs::remove_file(wal_sidecar(dest, "-shm"));
+
+    // Fast path: same filesystem -> direct atomic rename.
+    if std::fs::rename(&staged, dest).is_ok() {
+        return Ok(());
+    }
+
+    // Cross-filesystem / portal path: copy to a hidden sibling dotfile and
+    // atomically rename onto `dest` (falling back to direct copy if the portal
+    // mount only allows writing the granted file path).
     let file_name = dest
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("document.escr");
-    let seq = WORKING_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(".{file_name}.everscribble-tmp-{}-{seq}", std::process::id());
     let tmp_dest = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
         _ => PathBuf::from(tmp_name),
     };
-    let _ = std::fs::remove_file(&tmp_dest);
-    let tmp_str = tmp_dest.to_string_lossy().to_string();
-    if let Err(err) = conn.execute("VACUUM INTO ?1", params![tmp_str]) {
-        let _ = std::fs::remove_file(&tmp_dest);
-        return Err(err.into());
-    }
-    let _ = std::fs::remove_file(wal_sidecar(dest, "-wal"));
-    let _ = std::fs::remove_file(wal_sidecar(dest, "-shm"));
-    if let Err(err) = std::fs::rename(&tmp_dest, dest) {
-        let _ = std::fs::remove_file(&tmp_dest);
-        return Err(err.into());
-    }
+    let res = match std::fs::copy(&staged, &tmp_dest) {
+        Ok(_) => match std::fs::rename(&tmp_dest, dest) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp_dest);
+                std::fs::copy(&staged, dest).map(|_| ())
+            }
+        },
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp_dest);
+            std::fs::copy(&staged, dest).map(|_| ())
+        }
+    };
+    let _ = std::fs::remove_file(&staged);
+    res?;
     Ok(())
 }
 

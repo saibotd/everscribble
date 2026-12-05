@@ -70,9 +70,10 @@ Install the release binary, icon, `.desktop` entry, and `.escr` MIME type into y
 ```bash
 cargo build --release
 install -Dm755 target/release/everscribble ~/.local/bin/everscribble
-install -Dm644 assets/org.everscribble.App.svg ~/.local/share/icons/hicolor/scalable/apps/org.everscribble.App.svg
-install -Dm644 assets/org.everscribble.App.desktop ~/.local/share/applications/org.everscribble.App.desktop
-install -Dm644 assets/org.everscribble.App.xml ~/.local/share/mime/packages/org.everscribble.App.xml
+install -Dm644 assets/io.github.saibotd.Everscribble.svg ~/.local/share/icons/hicolor/scalable/apps/io.github.saibotd.Everscribble.svg
+install -Dm644 assets/io.github.saibotd.Everscribble.desktop ~/.local/share/applications/io.github.saibotd.Everscribble.desktop
+install -Dm644 assets/io.github.saibotd.Everscribble.xml ~/.local/share/mime/packages/io.github.saibotd.Everscribble.xml
+install -Dm644 assets/io.github.saibotd.Everscribble.metainfo.xml ~/.local/share/metainfo/io.github.saibotd.Everscribble.metainfo.xml
 update-mime-database ~/.local/share/mime
 update-desktop-database ~/.local/share/applications
 ```
