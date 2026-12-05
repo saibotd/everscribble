@@ -1,4 +1,7 @@
 /target
+/builddir
+/.flatpak-builder
+/repo
 *.db
 *.db-wal
 *.db-shm

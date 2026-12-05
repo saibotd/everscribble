@@ -5,12 +5,11 @@ App ID: **`io.github.saibotd.Everscribble`**
 ## Files
 
 - `io.github.saibotd.Everscribble.yml` — Flathub submission manifest (builds from a tagged GitHub release tarball + offline `cargo-sources.json`).
-- `io.github.saibotd.Everscribble.local.yml` — Local test manifest (builds directly from this working tree).
 - `cargo-sources.json` — Offline vendored Cargo crate sources generated from `Cargo.lock`.
 - `flathub.json` — Flathub build architecture config (`x86_64`, `aarch64`).
 - `update-cargo-sources.py` — Regenerates `cargo-sources.json` from `Cargo.lock` whenever dependencies change (`python3 flatpak/update-cargo-sources.py`).
 
-## 1. Test Locally with `org.flatpak.Builder`
+## 1. Build, Install & Lint Locally with `org.flatpak.Builder`
 
 Install the Flatpak builder, GNOME 51 SDK, and Rust extension once:
 
@@ -22,32 +21,32 @@ flatpak install -y flathub \
   org.freedesktop.Sdk.Extension.rust-stable//26.08
 ```
 
-Build and install locally from this checkout:
-
-```bash
-flatpak run --command=flathub-build org.flatpak.Builder --install \
-  flatpak/io.github.saibotd.Everscribble.local.yml
-flatpak run io.github.saibotd.Everscribble
-```
-
-## 2. Lint Before Submitting to Flathub
-
-After tagging a release on GitHub, compute its tarball SHA-256 and update `sha256:` in `flatpak/io.github.saibotd.Everscribble.yml`:
-
-```bash
-curl -sSL https://github.com/saibotd/everscribble/archive/refs/tags/v0.1.1.tar.gz | sha256sum
-```
-
-Build from the release manifest and run Flathub's official linter:
+Lint the manifest, build & install locally, run the app, and lint the built repo:
 
 ```bash
 flatpak run --command=flatpak-builder-lint org.flatpak.Builder manifest \
   flatpak/io.github.saibotd.Everscribble.yml
 
-flatpak run --command=flathub-build org.flatpak.Builder \
+flatpak run --command=flathub-build org.flatpak.Builder --install \
   flatpak/io.github.saibotd.Everscribble.yml
 
 flatpak run --command=flatpak-builder-lint org.flatpak.Builder repo repo/
+
+flatpak run io.github.saibotd.Everscribble
+```
+
+## 2. Updating for a New Release
+
+After tagging a new release on GitHub, compute its tarball SHA-256 and update `url:` / `sha256:` in `flatpak/io.github.saibotd.Everscribble.yml`:
+
+```bash
+curl -sSL https://github.com/saibotd/everscribble/archive/refs/tags/v0.1.1.tar.gz | sha256sum
+```
+
+If `Cargo.lock` changed, regenerate `cargo-sources.json`:
+
+```bash
+python3 flatpak/update-cargo-sources.py
 ```
 
 ## 3. Submit to Flathub
