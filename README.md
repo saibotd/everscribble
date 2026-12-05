@@ -2,6 +2,24 @@
 
 A minimalist Linux desktop application in **Rust + GTK4** for drawing 2D vector art on an infinite canvas with a graphics tablet.
 
+![Everscribble infinite canvas with Pen, Brush, Calligraphy Quill, Flood Fill, and Eraser tools](docs/screenshots/01-canvas-overview.png)
+
+## Screenshots
+
+| Export Areas (`V`) | Timeline Explorer (`T`) & Dark Theme |
+| :---: | :---: |
+| ![Named Export Areas sidebar with 1-click SVG re-export](docs/screenshots/02-export-areas.png) | ![Timeline Explorer scrubbing historical edits in native dark mode](docs/screenshots/03-timeline-dark.png) |
+| *Define named export regions with remembered `.svg` paths and partial-object toggles.* | *Scrub and jump to any historical step stored inside the `.escr` file, with native light & dark themes.* |
+
+<details>
+<summary><strong>Vector Tools & Guide Grid Showcase (Pen · Brush · Quill · Fill · Partial Eraser)</strong></summary>
+
+![Side-by-side comparison of Pen, Brush, Calligraphy Quill, bounded Flood Fill with holes, and partial Vector Eraser on a Pure White grid](docs/screenshots/04-tools-and-grid.png)
+
+*Left to right: **Pen** (pressure taper & crisp corners), **Brush** (dynamic bloom), **Calligraphy Quill** (broad-edge italic nib), **Flood Fill** (bounded fill preserving interior holes), and **Partial Eraser** (boolean vector carving).*
+
+</details>
+
 ## Features
 
 - **Infinite 64-bit Canvas:** Smooth pan & zoom with `rstar` spatial culling and zoomed-out LOD chunk caching.
