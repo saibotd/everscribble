@@ -93,3 +93,12 @@ pub const ICON_ERASER_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" vi
   <path d="M6.2 5.4l4.4 4.4" stroke="currentColor" stroke-width="1.25"/>
   <path d="M2.4 13.4h11.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
 </svg>"##;
+
+pub const ICON_DARKEN_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <path d="M10.5 2.1a5.8 5.8 0 1 0 3.4 10.3A4.9 4.9 0 0 1 10.5 2.1z" fill="currentColor" stroke="currentColor" stroke-width="0.8" stroke-linejoin="round"/>
+</svg>"##;
+
+pub const ICON_BRIGHTEN_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <circle cx="8" cy="8" r="3.0" fill="none" stroke="currentColor" stroke-width="1.4"/>
+  <path d="M8 1.5v1.9M8 12.6v1.9M1.5 8h1.9M12.6 8h1.9M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>
+</svg>"##;

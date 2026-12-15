@@ -9,8 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use es_core::{
     Aabb, AreaId, AssetKind, AssetPlacement, Camera, CanvasArea, Color, DocumentSettings,
-    ERASER_DEFAULT_WIDTH, ERASER_MAX_WIDTH, ERASER_MIN_WIDTH, Element, ElementId, FillShape,
-    Palette, Stroke, StrokePoint, StrokeStyle, ToolKind,
+    ERASER_DEFAULT_WIDTH, ERASER_MAX_WIDTH, ERASER_MIN_WIDTH, Element, ElementId,
+    FILL_DEFAULT_GAP_CLOSE, FILL_MAX_GAP_CLOSE, FILL_MIN_GAP_CLOSE, FillShade, FillShape, Palette,
+    Stroke, StrokePoint, StrokeStyle, ToolKind,
 };
 use directories::ProjectDirs;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -77,12 +78,13 @@ pub struct StoredAsset {
     pub data: Vec<u8>,
 }
 
-/// Specification for a newly created fill piece in `apply_erase_carve`.
+/// Specification for a newly created fill piece in `apply_erase_carve` or `apply_shade_fills`.
 #[derive(Debug, Clone)]
 pub struct NewFillSpec {
     pub color: Color,
     pub contours: Vec<Vec<[f64; 2]>>,
     pub z_order: i64,
+    pub shade: Option<FillShade>,
 }
 
 /// Result returned by `DocumentStore::apply_erase_carve`.
@@ -148,6 +150,12 @@ enum HistoryOp {
     /// Atomic real-life eraser carve: soft-deletes `removed_ids` and activates
     /// the surviving carved vector `added_ids`.
     EraseCarve {
+        removed_ids: Vec<ElementId>,
+        added_ids: Vec<ElementId>,
+    },
+    /// Atomic Darken / Brighten brush application onto existing filled regions.
+    ShadeFills {
+        darken: bool,
         removed_ids: Vec<ElementId>,
         added_ids: Vec<ElementId>,
     },
@@ -589,6 +597,82 @@ impl DocumentStore {
         Ok(())
     }
 
+    pub fn load_darken_width(&self) -> f64 {
+        self.load_brush_meta_width("darken_width")
+    }
+
+    pub fn save_darken_width(&self, width: f64) -> Result<()> {
+        self.save_brush_meta_width("darken_width", width)
+    }
+
+    pub fn load_brighten_width(&self) -> f64 {
+        self.load_brush_meta_width("brighten_width")
+    }
+
+    pub fn save_brighten_width(&self, width: f64) -> Result<()> {
+        self.save_brush_meta_width("brighten_width", width)
+    }
+
+    pub fn load_fill_gap_close(&self) -> f64 {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'fill_gap_close'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        match blob {
+            Some(bytes) => postcard::from_bytes::<f64>(&bytes)
+                .map(|w| w.clamp(FILL_MIN_GAP_CLOSE, FILL_MAX_GAP_CLOSE))
+                .unwrap_or(FILL_DEFAULT_GAP_CLOSE),
+            None => FILL_DEFAULT_GAP_CLOSE,
+        }
+    }
+
+    pub fn save_fill_gap_close(&self, gap_close: f64) -> Result<()> {
+        let clamped = gap_close.clamp(FILL_MIN_GAP_CLOSE, FILL_MAX_GAP_CLOSE);
+        let bytes = postcard::to_allocvec(&clamped)?;
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES ('fill_gap_close', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![bytes],
+        )?;
+        self.pending_flush.set(true);
+        Ok(())
+    }
+
+    fn load_brush_meta_width(&self, key: &str) -> f64 {
+        let blob: Option<Vec<u8>> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()
+            .ok()
+            .flatten();
+        match blob {
+            Some(bytes) => postcard::from_bytes::<f64>(&bytes)
+                .map(|w| w.clamp(ToolKind::Brush.min_width(), ToolKind::Brush.max_width()))
+                .unwrap_or_else(|_| ToolKind::Brush.default_width()),
+            None => ToolKind::Brush.default_width(),
+        }
+    }
+
+    fn save_brush_meta_width(&self, key: &str, width: f64) -> Result<()> {
+        let clamped = width.clamp(ToolKind::Brush.min_width(), ToolKind::Brush.max_width());
+        let bytes = postcard::to_allocvec(&clamped)?;
+        self.conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, bytes],
+        )?;
+        self.pending_flush.set(true);
+        Ok(())
+    }
+
     pub fn update_palette_slot(&mut self, slot: usize, color: Color) -> Result<()> {
         if slot >= 6 {
             return Ok(());
@@ -882,7 +966,7 @@ impl DocumentStore {
                 continue;
             }
             let (id, _) = allocate_id_and_z(&tx)?;
-            let fill = FillShape::new(id, spec.z_order, spec.color, spec.contours);
+            let fill = FillShape::new_with_shade(id, spec.z_order, spec.color, spec.contours, spec.shade);
             let elem = Element::Fill(fill);
             insert_element_tx(&tx, &elem)?;
             added_ids.push(id);
@@ -894,6 +978,67 @@ impl DocumentStore {
             push_history_op(
                 &tx,
                 &HistoryOp::EraseCarve {
+                    removed_ids: actual_removed_ids,
+                    added_ids,
+                },
+            )?;
+        }
+        tx.commit()?;
+        if !removed.is_empty() || !added.is_empty() {
+            self.mark_mutated();
+        }
+        Ok(EraseCarveResult { removed, added })
+    }
+
+    /// Atomically commits a Darken or Brighten brush stroke applied to filled areas:
+    /// soft-deletes any fully covered fills in `removed_ids` and inserts all newly
+    /// clipped shaded `FillShape` pieces under one undoable op.
+    pub fn apply_shade_fills(
+        &mut self,
+        darken: bool,
+        removed_ids: &[ElementId],
+        new_fills: Vec<NewFillSpec>,
+    ) -> Result<EraseCarveResult> {
+        if removed_ids.is_empty() && new_fills.is_empty() {
+            return Ok(EraseCarveResult {
+                removed: Vec::new(),
+                added: Vec::new(),
+            });
+        }
+        let tx = self.conn.transaction()?;
+        let mut removed = Vec::new();
+        let mut actual_removed_ids = Vec::new();
+        for &id in removed_ids {
+            if let Some((elem, deleted)) = load_element_raw_tx(&tx, id)?
+                && !deleted
+            {
+                let b = elem.bounds();
+                mark_element_deleted_tx(&tx, id, true, &b)?;
+                removed.push((id, b));
+                actual_removed_ids.push(id);
+            }
+        }
+
+        let mut added = Vec::with_capacity(new_fills.len());
+        let mut added_ids = Vec::with_capacity(new_fills.len());
+        for spec in new_fills {
+            if spec.contours.is_empty() {
+                continue;
+            }
+            let (id, _) = allocate_id_and_z(&tx)?;
+            let fill = FillShape::new_with_shade(id, spec.z_order, spec.color, spec.contours, spec.shade);
+            let elem = Element::Fill(fill);
+            insert_element_tx(&tx, &elem)?;
+            added_ids.push(id);
+            added.push(elem);
+        }
+
+        if !actual_removed_ids.is_empty() || !added_ids.is_empty() {
+            truncate_redo_tail(&tx)?;
+            push_history_op(
+                &tx,
+                &HistoryOp::ShadeFills {
+                    darken,
                     removed_ids: actual_removed_ids,
                     added_ids,
                 },
@@ -1334,6 +1479,16 @@ fn describe_op(conn: &Connection, op: &HistoryOp) -> String {
                 format!("Erased {} items", removed_ids.len())
             }
         }
+        HistoryOp::ShadeFills {
+            darken, added_ids, ..
+        } => {
+            let verb = if *darken { "Darkened" } else { "Brightened" };
+            if added_ids.len() <= 1 {
+                format!("{verb} fill")
+            } else {
+                format!("{verb} {} fills", added_ids.len())
+            }
+        }
     }
 }
 
@@ -1739,6 +1894,11 @@ fn apply_op_inverse(tx: &Transaction<'_>, op: HistoryOp) -> Result<HistoryDelta>
         HistoryOp::EraseCarve {
             removed_ids,
             added_ids,
+        }
+        | HistoryOp::ShadeFills {
+            removed_ids,
+            added_ids,
+            ..
         } => {
             let mut removed = Vec::new();
             for id in added_ids {
@@ -1856,6 +2016,11 @@ fn apply_op_forward(tx: &Transaction<'_>, op: HistoryOp) -> Result<HistoryDelta>
         HistoryOp::EraseCarve {
             removed_ids,
             added_ids,
+        }
+        | HistoryOp::ShadeFills {
+            removed_ids,
+            added_ids,
+            ..
         } => {
             let mut removed = Vec::new();
             for id in removed_ids {
@@ -2099,6 +2264,9 @@ mod tests {
         assert_eq!(store.load_eraser_width(), ERASER_DEFAULT_WIDTH);
         store.save_eraser_width(36.0).unwrap();
         assert_eq!(store.load_eraser_width(), 36.0);
+        assert_eq!(store.load_fill_gap_close(), FILL_DEFAULT_GAP_CLOSE);
+        store.save_fill_gap_close(12.0).unwrap();
+        assert_eq!(store.load_fill_gap_close(), 12.0);
 
         let stroke = store
             .add_stroke(
@@ -2138,11 +2306,13 @@ mod tests {
                         color: Color::rgb(20, 20, 20),
                         contours: vec![vec![[0.0, 0.0], [30.0, 0.0], [30.0, 4.0], [0.0, 4.0]]],
                         z_order: stroke.z_order,
+                        shade: None,
                     },
                     NewFillSpec {
                         color: Color::rgb(20, 20, 20),
                         contours: vec![vec![[70.0, 0.0], [100.0, 0.0], [100.0, 4.0], [70.0, 4.0]]],
                         z_order: stroke.z_order,
+                        shade: None,
                     },
                 ],
             )
@@ -2157,6 +2327,105 @@ mod tests {
         // Redo re-applies the carve
         assert!(store.redo().unwrap().is_some());
         assert_eq!(store.load_all_active_elements().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn shade_fills_and_shade_widths_roundtrip_with_undo_redo_and_timeline() {
+        let mut store = DocumentStore::open_in_memory().unwrap();
+        assert_eq!(store.load_darken_width(), ToolKind::Brush.default_width());
+        assert_eq!(store.load_brighten_width(), ToolKind::Brush.default_width());
+        store.save_darken_width(28.0).unwrap();
+        store.save_brighten_width(42.0).unwrap();
+        assert_eq!(store.load_darken_width(), 28.0);
+        assert_eq!(store.load_brighten_width(), 42.0);
+
+        let base_color = Color::rgb(60, 140, 220);
+        let base_fill = store
+            .add_fill(
+                base_color,
+                vec![vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]],
+                Some(5),
+            )
+            .unwrap();
+
+        let dark_shade = FillShade {
+            mode: es_core::ShadeMode::Darken,
+            base_color,
+        };
+        // 1. Darken carves base_fill into two non-overlapping pieces (left base + right darkened)
+        let dark_res = store
+            .apply_shade_fills(
+                true,
+                &[base_fill.id],
+                vec![
+                    NewFillSpec {
+                        color: base_color,
+                        contours: vec![vec![[0.0, 0.0], [50.0, 0.0], [50.0, 100.0], [0.0, 100.0]]],
+                        z_order: base_fill.z_order,
+                        shade: None,
+                    },
+                    NewFillSpec {
+                        color: base_color.shaded(es_core::ShadeMode::Darken),
+                        contours: vec![vec![[50.0, 0.0], [100.0, 0.0], [100.0, 100.0], [50.0, 100.0]]],
+                        z_order: base_fill.z_order,
+                        shade: Some(dark_shade),
+                    },
+                ],
+            )
+            .unwrap();
+        assert_eq!(dark_res.removed.len(), 1);
+        assert_eq!(dark_res.added.len(), 2);
+        let active_after_dark = store.load_all_active_elements().unwrap();
+        assert_eq!(active_after_dark.len(), 2);
+        let loaded_dark = active_after_dark
+            .iter()
+            .find_map(|e| match e {
+                Element::Fill(f) if f.shade == Some(dark_shade) => Some(f),
+                _ => None,
+            })
+            .expect("FillShade metadata must persist through SQLite");
+        let dark_id = loaded_dark.id;
+        let left_id = dark_res.added[0].id();
+
+        // 2. Brighten restores darkened piece and unifies it back with left base fill
+        let bright_res = store
+            .apply_shade_fills(
+                false,
+                &[left_id, dark_id],
+                vec![NewFillSpec {
+                    color: base_color,
+                    contours: vec![vec![[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]]],
+                    z_order: base_fill.z_order,
+                    shade: None,
+                }],
+            )
+            .unwrap();
+        assert_eq!(bright_res.removed.len(), 2);
+        assert_eq!(bright_res.added.len(), 1);
+        assert_eq!(store.load_all_active_elements().unwrap().len(), 1);
+
+        let (_cursor, timeline) = store.list_timeline().unwrap();
+        let labels: Vec<&str> = timeline.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, vec!["Fill shape", "Darkened 2 fills", "Brightened fill"]);
+
+        // Undo Brighten -> restores both carved pieces including dark_id with shade metadata
+        assert!(store.undo().unwrap().is_some());
+        let active_after_undo1 = store.load_all_active_elements().unwrap();
+        assert_eq!(active_after_undo1.len(), 2);
+        assert!(active_after_undo1.iter().any(|e| e.id() == dark_id));
+
+        // Undo Darken -> back to original uncarved base_fill
+        assert!(store.undo().unwrap().is_some());
+        let active_after_undo2 = store.load_all_active_elements().unwrap();
+        assert_eq!(active_after_undo2.len(), 1);
+        assert_eq!(active_after_undo2[0].id(), base_fill.id);
+
+        // Redo Darken + Brighten -> unified back cleanly
+        assert!(store.redo().unwrap().is_some());
+        assert!(store.redo().unwrap().is_some());
+        let active_after_redo = store.load_all_active_elements().unwrap();
+        assert_eq!(active_after_redo.len(), 1);
+        assert_eq!(active_after_redo[0].id(), bright_res.added[0].id());
     }
 
     #[test]

@@ -2,11 +2,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::color::{Color, MUTED_BG, PAPER_BG, WHITE_BG};
+use crate::color::{Color, MUTED_BG, PAPER_BG, ShadeMode, WHITE_BG};
 use crate::element::Aabb;
 use crate::stroke::ToolKind;
 
 /// Active interactive canvas tool.
+/// NOTE: Append new variants at the end to preserve `postcard` compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum CanvasTool {
     #[default]
@@ -18,12 +19,19 @@ pub enum CanvasTool {
     Area,
     Fill,
     Eraser,
+    Darken,
+    Brighten,
 }
 
 pub const ERASER_MIN_WIDTH: f64 = 4.0;
 pub const ERASER_MAX_WIDTH: f64 = 80.0;
 pub const ERASER_DEFAULT_WIDTH: f64 = 20.0;
 pub const ERASER_SIZE_PRESETS: [f64; 3] = [10.0, 22.0, 44.0];
+
+pub const FILL_MIN_GAP_CLOSE: f64 = 0.0;
+pub const FILL_MAX_GAP_CLOSE: f64 = 24.0;
+pub const FILL_DEFAULT_GAP_CLOSE: f64 = 6.0;
+pub const FILL_GAP_CLOSE_PRESETS: [f64; 3] = [0.0, 6.0, 14.0];
 
 impl CanvasTool {
     pub fn as_stroke_tool(self) -> Option<ToolKind> {
@@ -35,7 +43,17 @@ impl CanvasTool {
             | CanvasTool::Hand
             | CanvasTool::Area
             | CanvasTool::Fill
-            | CanvasTool::Eraser => None,
+            | CanvasTool::Eraser
+            | CanvasTool::Darken
+            | CanvasTool::Brighten => None,
+        }
+    }
+
+    pub fn shade_mode(self) -> Option<ShadeMode> {
+        match self {
+            CanvasTool::Darken => Some(ShadeMode::Darken),
+            CanvasTool::Brighten => Some(ShadeMode::Brighten),
+            _ => None,
         }
     }
 }

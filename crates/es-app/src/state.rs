@@ -7,8 +7,10 @@ use std::time::Instant;
 use es_core::{
     Aabb, AreaId, AssetKind, AssetPlacement, BackgroundStyle, Camera, CanvasArea, CanvasTool,
     Color, DocumentSettings, ERASER_MAX_WIDTH, ERASER_MIN_WIDTH, ERASER_SIZE_PRESETS, Element,
-    ElementId, FillShape, Palette, SidebarTab, SpatialIndex, Stroke, StrokePoint, StrokeStabilizer,
-    StrokeStyle, ToolKind, build_eraser_capsule, build_stroke_outline, carve_element_with_capsule,
+    ElementId, FILL_GAP_CLOSE_PRESETS, FILL_MAX_GAP_CLOSE, FILL_MIN_GAP_CLOSE, FillShape, Palette,
+    ShadeMode, SidebarTab, SpatialIndex, Stroke, StrokePoint, StrokeStabilizer, StrokeStyle,
+    ToolKind, build_eraser_capsule, build_stroke_outline, carve_element_with_capsule,
+    compute_stroke_bounds, shade_fills_with_outline,
 };
 use es_io::{
     FloodFillOutcome, SvgExportOptions, decode_image_rgba, export_svg, flood_fill_strokes,
@@ -25,9 +27,13 @@ pub const CHUNK_CACHE_THRESHOLD: usize = 800;
 
 pub struct ActiveStroke {
     pub style: StrokeStyle,
+    /// `None` for normal ink strokes; `Some(ShadeMode)` for Darken / Brighten brushes
+    /// applied strictly to filled areas.
+    pub shade_mode: Option<ShadeMode>,
     pub points: Vec<StrokePoint>,
     pub stabilizer: StrokeStabilizer,
     pub preview_path: Option<gsk::Path>,
+    pub preview_bounds: Aabb,
     pub preview_dirty: bool,
 }
 
@@ -121,6 +127,9 @@ pub struct AppState {
     pub palette: Palette,
     pub ui: UiState,
     pub eraser_width: f64,
+    pub darken_width: f64,
+    pub brighten_width: f64,
+    pub fill_gap_close: f64,
     pub canvas_tool: CanvasTool,
 
     pub active_stroke: Option<ActiveStroke>,
@@ -152,6 +161,9 @@ impl AppState {
         let palette = store.load_palette()?;
         let ui = store.load_ui_state()?;
         let eraser_width = store.load_eraser_width();
+        let darken_width = store.load_darken_width();
+        let brighten_width = store.load_brighten_width();
+        let fill_gap_close = store.load_fill_gap_close();
         let doc_settings = store.load_document_settings()?;
         let loaded = store.load_all_active_elements()?;
         let areas = store.load_areas()?;
@@ -201,6 +213,9 @@ impl AppState {
             palette,
             ui,
             eraser_width,
+            darken_width,
+            brighten_width,
+            fill_gap_close,
             canvas_tool,
             active_stroke: None,
             last_stylus_time: None,
@@ -227,6 +242,9 @@ impl AppState {
         let palette = new_store.load_palette()?;
         let ui = new_store.load_ui_state()?;
         let eraser_width = new_store.load_eraser_width();
+        let darken_width = new_store.load_darken_width();
+        let brighten_width = new_store.load_brighten_width();
+        let fill_gap_close = new_store.load_fill_gap_close();
         let doc_settings = new_store.load_document_settings()?;
         let loaded = new_store.load_all_active_elements()?;
         let areas = new_store.load_areas()?;
@@ -258,6 +276,9 @@ impl AppState {
         self.palette = palette;
         self.ui = ui;
         self.eraser_width = eraser_width;
+        self.darken_width = darken_width;
+        self.brighten_width = brighten_width;
+        self.fill_gap_close = fill_gap_close;
         self.doc_settings = doc_settings;
         self.elements = elements;
         self.areas = areas;
@@ -471,36 +492,65 @@ impl AppState {
     }
 
     pub fn active_width(&self) -> f64 {
-        if self.canvas_tool == CanvasTool::Eraser {
-            self.eraser_width
-        } else {
-            self.width_for_tool(self.ui.active_tool)
+        match self.canvas_tool {
+            CanvasTool::Eraser => self.eraser_width,
+            CanvasTool::Darken => self.darken_width,
+            CanvasTool::Brighten => self.brighten_width,
+            CanvasTool::Fill => self.fill_gap_close,
+            _ => self.width_for_tool(self.ui.active_tool),
         }
     }
 
     pub fn active_width_range(&self) -> (f64, f64) {
-        if self.canvas_tool == CanvasTool::Eraser {
-            (ERASER_MIN_WIDTH, ERASER_MAX_WIDTH)
-        } else {
-            let t = self.ui.active_tool;
-            (t.min_width(), t.max_width())
+        match self.canvas_tool {
+            CanvasTool::Eraser => (ERASER_MIN_WIDTH, ERASER_MAX_WIDTH),
+            CanvasTool::Darken | CanvasTool::Brighten => {
+                (ToolKind::Brush.min_width(), ToolKind::Brush.max_width())
+            }
+            CanvasTool::Fill => (FILL_MIN_GAP_CLOSE, FILL_MAX_GAP_CLOSE),
+            _ => {
+                let t = self.ui.active_tool;
+                (t.min_width(), t.max_width())
+            }
         }
     }
 
     pub fn active_size_presets(&self) -> [f64; 3] {
-        if self.canvas_tool == CanvasTool::Eraser {
-            ERASER_SIZE_PRESETS
-        } else {
-            self.ui.active_tool.size_presets()
+        match self.canvas_tool {
+            CanvasTool::Eraser => ERASER_SIZE_PRESETS,
+            CanvasTool::Darken | CanvasTool::Brighten => ToolKind::Brush.size_presets(),
+            CanvasTool::Fill => FILL_GAP_CLOSE_PRESETS,
+            _ => self.ui.active_tool.size_presets(),
         }
     }
 
     pub fn set_active_width(&mut self, w: f64) {
-        if self.canvas_tool == CanvasTool::Eraser {
-            let clamped = w.clamp(ERASER_MIN_WIDTH, ERASER_MAX_WIDTH);
-            self.eraser_width = clamped;
-            let _ = self.store.save_eraser_width(clamped);
-            return;
+        match self.canvas_tool {
+            CanvasTool::Eraser => {
+                let clamped = w.clamp(ERASER_MIN_WIDTH, ERASER_MAX_WIDTH);
+                self.eraser_width = clamped;
+                let _ = self.store.save_eraser_width(clamped);
+                return;
+            }
+            CanvasTool::Darken => {
+                let clamped = w.clamp(ToolKind::Brush.min_width(), ToolKind::Brush.max_width());
+                self.darken_width = clamped;
+                let _ = self.store.save_darken_width(clamped);
+                return;
+            }
+            CanvasTool::Brighten => {
+                let clamped = w.clamp(ToolKind::Brush.min_width(), ToolKind::Brush.max_width());
+                self.brighten_width = clamped;
+                let _ = self.store.save_brighten_width(clamped);
+                return;
+            }
+            CanvasTool::Fill => {
+                let clamped = w.clamp(FILL_MIN_GAP_CLOSE, FILL_MAX_GAP_CLOSE);
+                self.fill_gap_close = clamped;
+                let _ = self.store.save_fill_gap_close(clamped);
+                return;
+            }
+            _ => {}
         }
         let tool = self.ui.active_tool;
         let clamped = w.clamp(tool.min_width(), tool.max_width());
@@ -510,6 +560,13 @@ impl AppState {
             ToolKind::Calligraphy => self.ui.calligraphy_width = clamped,
         }
         let _ = self.store.save_ui_state(&self.ui);
+    }
+
+    pub fn has_active_shade_stroke(&self) -> bool {
+        self.active_stroke
+            .as_ref()
+            .and_then(|a| a.shade_mode)
+            .is_some()
     }
 
     pub fn select_palette_slot(&mut self, slot: usize) {
@@ -881,14 +938,20 @@ impl AppState {
         tilt_y: f32,
         time_ms: u64,
     ) {
-        let tool = self
-            .canvas_tool
-            .as_stroke_tool()
-            .unwrap_or(self.ui.active_tool);
+        let shade_mode = self.canvas_tool.shade_mode();
+        let (tool, base_width) = if shade_mode.is_some() {
+            (ToolKind::Brush, self.active_width())
+        } else {
+            let t = self
+                .canvas_tool
+                .as_stroke_tool()
+                .unwrap_or(self.ui.active_tool);
+            (t, self.width_for_tool(t))
+        };
         let style = StrokeStyle {
             tool,
             color: self.active_color(),
-            base_width: self.width_for_tool(tool),
+            base_width,
         };
         let mut stabilizer = match style.tool {
             ToolKind::Pen => StrokeStabilizer::new(14.0, 0.12),
@@ -905,12 +968,15 @@ impl AppState {
             time_ms,
         };
         let points = vec![pt];
+        let preview_bounds = compute_stroke_bounds(&style, &points);
         self.last_pressure = pressure;
         self.active_stroke = Some(ActiveStroke {
             style,
+            shade_mode,
             points,
             stabilizer,
             preview_path: None,
+            preview_bounds,
             preview_dirty: true,
         });
     }
@@ -949,6 +1015,7 @@ impl AppState {
         {
             active.preview_path =
                 bezpath_to_gsk(&build_stroke_outline(&active.style, &active.points));
+            active.preview_bounds = compute_stroke_bounds(&active.style, &active.points);
             active.preview_dirty = false;
         }
     }
@@ -958,6 +1025,67 @@ impl AppState {
             return;
         };
         if active.points.is_empty() {
+            return;
+        }
+        if let Some(mode) = active.shade_mode {
+            let outline = build_stroke_outline(&active.style, &active.points);
+            let stroke_bounds = compute_stroke_bounds(&active.style, &active.points);
+            if !stroke_bounds.is_valid() || outline.elements().is_empty() {
+                return;
+            }
+            let candidate_ids = self.spatial.query_rect(&stroke_bounds.expand(2.0));
+            let candidate_fills: Vec<&FillShape> = candidate_ids
+                .iter()
+                .filter_map(|id| match self.elements.get(id) {
+                    Some(Element::Fill(f)) => Some(f),
+                    _ => None,
+                })
+                .collect();
+            let outcome =
+                shade_fills_with_outline(&outline, active.style.base_width, mode, &candidate_fills);
+            if outcome.is_empty() {
+                return;
+            }
+            let new_fills: Vec<NewFillSpec> = outcome
+                .added_pieces
+                .into_iter()
+                .map(|p| NewFillSpec {
+                    color: p.color,
+                    contours: p.contours,
+                    z_order: p.z_order,
+                    shade: p.shade,
+                })
+                .collect();
+            match self.store.apply_shade_fills(
+                mode == ShadeMode::Darken,
+                &outcome.replaced_ids,
+                new_fills,
+            ) {
+                Ok(res) => {
+                    for (id, bounds) in res.removed {
+                        self.spatial.remove(id, bounds);
+                        self.elements.remove(&id);
+                        self.path_cache.remove(&id);
+                        self.selected_elements.remove(&id);
+                        self.invalidate_chunks_for_bounds(&bounds);
+                    }
+                    for elem in res.added {
+                        let id = elem.id();
+                        let bounds = elem.bounds();
+                        if let Element::Fill(ref f) = elem
+                            && let Some(path) = bezpath_to_gsk(&f.outline())
+                        {
+                            self.path_cache.insert(id, path);
+                        }
+                        self.spatial.insert(id, bounds);
+                        self.elements.insert(id, elem);
+                        self.invalidate_chunks_for_bounds(&bounds);
+                    }
+                }
+                Err(err) => {
+                    self.set_status(format!("Shade stroke failed: {err}"));
+                }
+            }
             return;
         }
         match self.store.add_stroke(active.style, active.points) {
@@ -1018,6 +1146,7 @@ impl AppState {
                 let color = frag.fill.color;
                 let z_order = frag.fill.z_order;
                 let id = frag.fill.id;
+                let shade = frag.fill.shade;
                 let elem = Element::Fill(frag.fill);
                 match carve_element_with_capsule(
                     &elem,
@@ -1038,7 +1167,7 @@ impl AppState {
                     Some(shapes) => {
                         modified = true;
                         for contours in shapes {
-                            let fill = FillShape::new(id, z_order, color, contours);
+                            let fill = FillShape::new_with_shade(id, z_order, color, contours, shade);
                             let path = bezpath_to_gsk(&fill.outline());
                             next_frags.push(EraseFragment { fill, path });
                         }
@@ -1057,9 +1186,9 @@ impl AppState {
             let Some(elem) = self.elements.get(&id) else {
                 continue;
             };
-            let (color, z_order) = match elem {
-                Element::Stroke(s) => (s.style.color, s.z_order),
-                Element::Fill(f) => (f.color, f.z_order),
+            let (color, z_order, shade) = match elem {
+                Element::Stroke(s) => (s.style.color, s.z_order, None),
+                Element::Fill(f) => (f.color, f.z_order, f.shade),
                 Element::Asset(_) => continue,
             };
             if let Some(shapes) = carve_element_with_capsule(
@@ -1073,7 +1202,7 @@ impl AppState {
                 modified = true;
                 let mut frags = Vec::with_capacity(shapes.len());
                 for contours in shapes {
-                    let fill = FillShape::new(id, z_order, color, contours);
+                    let fill = FillShape::new_with_shade(id, z_order, color, contours, shade);
                     let path = bezpath_to_gsk(&fill.outline());
                     frags.push(EraseFragment { fill, path });
                 }
@@ -1103,6 +1232,7 @@ impl AppState {
                         color: frag.fill.color,
                         contours: frag.fill.contours,
                         z_order: frag.fill.z_order,
+                        shade: frag.fill.shade,
                     });
                 }
             }
@@ -1169,6 +1299,7 @@ impl AppState {
             .collect();
 
         let active_color = self.active_color();
+        let gap_close_world = self.fill_gap_close / cam.zoom.max(1e-4);
 
         match flood_fill_strokes(
             &strokes,
@@ -1176,6 +1307,7 @@ impl AppState {
             [world_pt.x, world_pt.y],
             &search_bounds,
             1536,
+            gap_close_world,
         ) {
             FloodFillOutcome::HitStroke => {
                 let tol = (2.0 / cam.zoom).max(0.5);
@@ -1304,10 +1436,11 @@ impl AppState {
         let mut updated = orig.clone();
         match &mut updated {
             Element::Fill(f) => {
-                if f.color == color {
+                if f.color == color && f.shade.is_none() {
                     return false;
                 }
                 f.color = color;
+                f.shade = None;
             }
             Element::Stroke(s) => {
                 if s.style.color == color {

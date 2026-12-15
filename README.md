@@ -29,6 +29,7 @@ A minimalist Linux desktop application in **Rust + GTK4** for drawing 2D vector 
   - **Brush (`B`):** Wide dynamic pressure bloom, velocity thinning, and tilt-modulated elliptical tip.
   - **Calligraphy Quill (`C`):** Broad-edge italic nib with sharp directional thin/thick contrast and angled terminals.
   - **Fill (`F`):** Bounded vector flood-fill (including interior holes, placed cleanly beneath enclosing ink strokes) plus one-click recoloring of existing fills and strokes.
+  - **Darken (`D`) & Brighten (`L`):** Brush-style vector shading and highlighting tools that apply strictly inside filled areas (staying cleanly behind ink outlines) with full pressure, velocity, and tilt response.
   - **Eraser (`E`):** Real-life partial vector eraser — smoothly carves, trims, splits, or punches holes through strokes and fills (works with mouse, trackpad, normal stylus tip, or flipped stylus eraser tip) while exporting cleanly as transparent SVG paths.
 - **Object Selector (`S`):** Click or marquee-select strokes, fills, and imported assets (`Shift` for multi-select), move, resize, rotate, and delete with full undo/redo.
 - **Multi-file `.escr` SQLite Documents:** Every `.escr` file is a self-contained SQLite database (WAL mode, toggleable **Autosave**, per-document flat background & configurable grid, per-document editable 6-color palette, and persistent undo/redo history).
@@ -82,10 +83,10 @@ update-desktop-database ~/.local/share/applications
 
 | Action | Shortcut / Input |
 | :--- | :--- |
-| **Tools** | `P` Pen · `B` Brush · `C` Quill · `F` Fill · `E` Eraser · `S` Select · `A` Area |
+| **Tools** | `P` Pen · `B` Brush · `C` Quill · `F` Fill · `D` Darken · `L` Brighten · `E` Eraser · `S` Select · `A` Area |
 | **Pan** | Pen barrel buttons · Middle / Right mouse drag (`H` for Hand pan mode) |
 | **Zoom** | Scroll wheel · Touchpad pinch · `+` / `-` / `0` (reset 100%) |
-| **Brush / Eraser Size** | `[` / `]` · Slider · `S` / `M` / `L` presets |
+| **Brush / Eraser / Fill Size** | `[` / `]` · Slider · `S` / `M` / `L` presets (controls gap closing on Fill) |
 | **Color Palette** | `1`–`6` select swatch · Right-click swatch to edit · Pencil icon for Palette Editor |
 | **Erase** | Eraser tool (`E`) drag · or flip graphics tablet stylus to eraser tip |
 | **Selection** | Drag body to move · Drag corners to resize (`Shift` free) · Drag top handle to rotate (`Shift` 15° snap) · `Delete`/`Backspace` to delete |

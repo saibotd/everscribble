@@ -10,8 +10,8 @@ use gtk4::{gdk, gio};
 use crate::canvas::CanvasWidget;
 use crate::dialogs::open_palette_editor_dialog;
 use crate::icons::{
-    ICON_AREA_SVG, ICON_BRUSH_SVG, ICON_ERASER_SVG, ICON_FILL_SVG, ICON_PEN_SVG, ICON_QUILL_SVG,
-    ICON_SELECT_SVG, themed_image, tool_image,
+    ICON_AREA_SVG, ICON_BRIGHTEN_SVG, ICON_BRUSH_SVG, ICON_DARKEN_SVG, ICON_ERASER_SVG,
+    ICON_FILL_SVG, ICON_PEN_SVG, ICON_QUILL_SVG, ICON_SELECT_SVG, themed_image, tool_image,
 };
 use crate::state::AppState;
 
@@ -23,6 +23,8 @@ pub struct ToolbarHandles {
     brush_btn: gtk4::ToggleButton,
     quill_btn: gtk4::ToggleButton,
     fill_btn: gtk4::ToggleButton,
+    darken_btn: gtk4::ToggleButton,
+    brighten_btn: gtk4::ToggleButton,
     eraser_btn: gtk4::ToggleButton,
     select_btn: gtk4::ToggleButton,
     area_btn: gtk4::ToggleButton,
@@ -64,6 +66,18 @@ impl ToolbarHandles {
             Some(&pen_btn),
             fg,
         );
+        let darken_btn = make_tool_button(
+            ICON_DARKEN_SVG,
+            "Darken brush: shade filled areas (D)",
+            Some(&pen_btn),
+            fg,
+        );
+        let brighten_btn = make_tool_button(
+            ICON_BRIGHTEN_SVG,
+            "Brighten brush: highlight filled areas (L)",
+            Some(&pen_btn),
+            fg,
+        );
         let eraser_btn = make_tool_button(
             ICON_ERASER_SVG,
             "Eraser: drag to erase parts of strokes and fills (E)",
@@ -87,6 +101,8 @@ impl ToolbarHandles {
         root.append(&brush_btn);
         root.append(&quill_btn);
         root.append(&fill_btn);
+        root.append(&darken_btn);
+        root.append(&brighten_btn);
         root.append(&eraser_btn);
         root.append(&select_btn);
         root.append(&area_btn);
@@ -186,6 +202,8 @@ impl ToolbarHandles {
             brush_btn,
             quill_btn,
             fill_btn,
+            darken_btn,
+            brighten_btn,
             eraser_btn,
             select_btn,
             area_btn,
@@ -205,6 +223,8 @@ impl ToolbarHandles {
             (&handles.brush_btn, CanvasTool::Brush),
             (&handles.quill_btn, CanvasTool::Calligraphy),
             (&handles.fill_btn, CanvasTool::Fill),
+            (&handles.darken_btn, CanvasTool::Darken),
+            (&handles.brighten_btn, CanvasTool::Brighten),
             (&handles.eraser_btn, CanvasTool::Eraser),
             (&handles.select_btn, CanvasTool::Select),
             (&handles.area_btn, CanvasTool::Area),
@@ -333,6 +353,8 @@ impl ToolbarHandles {
                 CanvasTool::Brush => self.brush_btn.set_active(true),
                 CanvasTool::Calligraphy => self.quill_btn.set_active(true),
                 CanvasTool::Fill => self.fill_btn.set_active(true),
+                CanvasTool::Darken => self.darken_btn.set_active(true),
+                CanvasTool::Brighten => self.brighten_btn.set_active(true),
                 CanvasTool::Eraser => self.eraser_btn.set_active(true),
                 CanvasTool::Select => self.select_btn.set_active(true),
                 CanvasTool::Area => self.area_btn.set_active(true),
@@ -340,13 +362,13 @@ impl ToolbarHandles {
             }
             let (min_w, max_w) = state.active_width_range();
             self.width_scale.set_range(min_w, max_w);
-            self.width_scale.set_tooltip_text(Some(
-                if state.canvas_tool == CanvasTool::Eraser {
-                    "Eraser size ([ / ])"
-                } else {
-                    "Brush size ([ / ])"
-                },
-            ));
+            self.width_scale.set_tooltip_text(Some(match state.canvas_tool {
+                CanvasTool::Eraser => "Eraser size ([ / ])",
+                CanvasTool::Darken => "Darken brush size ([ / ])",
+                CanvasTool::Brighten => "Brighten brush size ([ / ])",
+                CanvasTool::Fill => "Fill gap closing ([ / ])",
+                _ => "Brush size ([ / ])",
+            }));
         }
 
         let target_w = state.active_width();

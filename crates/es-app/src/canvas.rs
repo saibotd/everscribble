@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
-use es_core::{Aabb, CALLIGRAPHY_NIB_ANGLE_DEG, CanvasArea, CanvasTool, Element};
+use es_core::{Aabb, CALLIGRAPHY_NIB_ANGLE_DEG, CanvasArea, CanvasTool, Element, ShadeMode};
 use gtk4::glib::translate::IntoGlib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -113,7 +113,19 @@ mod imp {
             let scale_factor = widget.scale_factor().max(1) as f64;
             let use_chunk_lod = visible_order.len() > CHUNK_CACHE_THRESHOLD
                 && state.transform_session.is_none()
-                && state.erase_session.is_none();
+                && state.erase_session.is_none()
+                && !state.has_active_shade_stroke();
+
+            // Rebuild live active stroke preview at most once per display frame.
+            state.ensure_active_stroke_preview();
+            let active_shade: Option<(ShadeMode, gsk::Path, Aabb)> = state
+                .active_stroke
+                .as_ref()
+                .and_then(|active| {
+                    let mode = active.shade_mode?;
+                    let path = active.preview_path.clone()?;
+                    Some((mode, path, active.preview_bounds))
+                });
 
             if use_chunk_lod {
                 // Zoomed-out LOD path: render dense stroke regions from cached
@@ -245,15 +257,29 @@ mod imp {
                                     gsk::FillRule::EvenOdd,
                                     &gdk::RGBA::new(r, g, b, a),
                                 );
+                                if let Some((mode, ref brush_path, ref brush_bounds)) = active_shade
+                                    && fill.bounds.intersects(brush_bounds)
+                                    && let Some((shaded, _)) = fill.next_shade_state(mode)
+                                {
+                                    let [sr, sg, sb, sa] = shaded.to_rgba_f32();
+                                    snapshot.push_fill(&path, gsk::FillRule::EvenOdd);
+                                    snapshot.append_fill(
+                                        brush_path,
+                                        gsk::FillRule::Winding,
+                                        &gdk::RGBA::new(sr, sg, sb, sa),
+                                    );
+                                    snapshot.pop();
+                                }
                             }
                         }
                     }
                 }
             }
 
-            // Live active stroke overlay (rebuilt at most once per display frame).
-            state.ensure_active_stroke_preview();
+            // Live active stroke overlay for standard ink tools (Darken/Brighten
+            // previews are clipped inline onto each filled area above).
             if let Some(ref active) = state.active_stroke
+                && active.shade_mode.is_none()
                 && let Some(ref path) = active.preview_path
             {
                 let [r, g, b, a] = active.style.color.to_rgba_f32();
@@ -692,6 +718,18 @@ fn draw_brush_cursor(snapshot: &gtk4::Snapshot, state: &AppState, cam: &es_core:
             snapshot.restore();
         }
         CanvasTool::Fill => {
+            if state.fill_gap_close > 0.5 {
+                let gap_r = ((state.fill_gap_close * 0.5) as f32).clamp(1.5, 48.0);
+                let ring_pb = gsk::PathBuilder::new();
+                ring_pb.add_circle(&graphene::Point::new(cx, cy), gap_r);
+                let ring = ring_pb.to_path();
+                let halo = gsk::Stroke::new(2.0);
+                halo.set_dash(&[3.0, 2.5]);
+                snapshot.append_stroke(&ring, &halo, &gdk::RGBA::new(1.0, 1.0, 1.0, 0.80));
+                let dash = gsk::Stroke::new(1.1);
+                dash.set_dash(&[3.0, 2.5]);
+                snapshot.append_stroke(&ring, &dash, &gdk::RGBA::new(0.10, 0.10, 0.12, 0.85));
+            }
             let dot_pb = gsk::PathBuilder::new();
             dot_pb.add_circle(&graphene::Point::new(cx + 12.0, cy + 12.0), 5.5);
             let dot = dot_pb.to_path();
@@ -710,6 +748,55 @@ fn draw_brush_cursor(snapshot: &gtk4::Snapshot, state: &AppState, cam: &es_core:
                 &gsk::Stroke::new(1.0),
                 &gdk::RGBA::new(0.10, 0.10, 0.12, 0.85),
             );
+        }
+        CanvasTool::Darken | CanvasTool::Brighten => {
+            let width = state.active_width();
+            let outer_r = ((width * 0.55 * cam.zoom) as f32).clamp(2.5, 320.0);
+            let inner_r = (outer_r * 0.36).max(1.6);
+
+            let outer_pb = gsk::PathBuilder::new();
+            outer_pb.add_circle(&graphene::Point::new(cx, cy), outer_r);
+            let outer_ring = outer_pb.to_path();
+
+            let is_darken = state.canvas_tool == CanvasTool::Darken;
+            let fill_rgba = if is_darken {
+                gdk::RGBA::new(0.06, 0.06, 0.08, 0.14)
+            } else {
+                gdk::RGBA::new(1.0, 0.99, 0.94, 0.18)
+            };
+            snapshot.append_fill(&outer_ring, gsk::FillRule::Winding, &fill_rgba);
+            snapshot.append_stroke(
+                &outer_ring,
+                &gsk::Stroke::new(2.2),
+                &gdk::RGBA::new(1.0, 1.0, 1.0, 0.85),
+            );
+            snapshot.append_stroke(
+                &outer_ring,
+                &gsk::Stroke::new(1.1),
+                &gdk::RGBA::new(0.10, 0.10, 0.12, 0.88),
+            );
+
+            let inner_pb = gsk::PathBuilder::new();
+            inner_pb.add_circle(&graphene::Point::new(cx, cy), inner_r);
+            let inner_ring = inner_pb.to_path();
+            if is_darken {
+                snapshot.append_fill(
+                    &inner_ring,
+                    gsk::FillRule::Winding,
+                    &gdk::RGBA::new(0.08, 0.08, 0.10, 0.58),
+                );
+            } else {
+                snapshot.append_fill(
+                    &inner_ring,
+                    gsk::FillRule::Winding,
+                    &gdk::RGBA::new(1.0, 1.0, 1.0, 0.72),
+                );
+                snapshot.append_stroke(
+                    &inner_ring,
+                    &gsk::Stroke::new(1.0),
+                    &gdk::RGBA::new(0.12, 0.12, 0.14, 0.65),
+                );
+            }
         }
         CanvasTool::Eraser | CanvasTool::Select | CanvasTool::Hand | CanvasTool::Area => {}
     }
@@ -772,6 +859,8 @@ impl CanvasWidget {
                 CanvasTool::Pen
                 | CanvasTool::Brush
                 | CanvasTool::Calligraphy
+                | CanvasTool::Darken
+                | CanvasTool::Brighten
                 | CanvasTool::Eraser => "none",
                 CanvasTool::Fill => "crosshair",
                 CanvasTool::Select => "default",
@@ -826,7 +915,13 @@ impl CanvasWidget {
                     (
                         st.eraser_active
                             || st.canvas_tool.as_stroke_tool().is_some()
-                            || matches!(st.canvas_tool, CanvasTool::Eraser | CanvasTool::Fill),
+                            || matches!(
+                                st.canvas_tool,
+                                CanvasTool::Eraser
+                                    | CanvasTool::Fill
+                                    | CanvasTool::Darken
+                                    | CanvasTool::Brighten
+                            ),
                         st.canvas_tool == CanvasTool::Area,
                     )
                 };
@@ -928,7 +1023,11 @@ impl CanvasWidget {
                         CanvasTool::Fill => {
                             st.fill_at(world_pt, vw, vh);
                         }
-                        CanvasTool::Pen | CanvasTool::Brush | CanvasTool::Calligraphy => {
+                        CanvasTool::Pen
+                        | CanvasTool::Brush
+                        | CanvasTool::Calligraphy
+                        | CanvasTool::Darken
+                        | CanvasTool::Brighten => {
                             let pressure =
                                 gesture.axis(gdk::AxisUse::Pressure).unwrap_or(0.5) as f32;
                             let tilt_x = gesture.axis(gdk::AxisUse::Xtilt).unwrap_or(0.0) as f32;

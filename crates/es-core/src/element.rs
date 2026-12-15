@@ -3,7 +3,7 @@
 use kurbo::{BezPath, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
-use crate::color::Color;
+use crate::color::{Color, ShadeMode};
 use crate::stroke::{Stroke, compute_stroke_bounds};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -188,10 +188,20 @@ impl AssetPlacement {
     }
 }
 
+/// Shade provenance for a `FillShape` produced by the Darken or Brighten brush.
+/// Tracks the direction and original base color so repeated Darken/Brighten strokes
+/// unify into a single uniform shade without double-shading, while the opposite
+/// brush restores the exact original base color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FillShade {
+    pub mode: ShadeMode,
+    pub base_color: Color,
+}
+
 /// A closed vector filled region created by the Fill (paint bucket) tool.
 /// Stored as one or more world-space polygon contours rendered with the
 /// `EvenOdd` fill rule so interior holes stay transparent.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FillShape {
     pub id: ElementId,
     pub z_order: i64,
@@ -199,10 +209,22 @@ pub struct FillShape {
     /// Outer boundary and any interior hole contours in world coordinates.
     pub contours: Vec<Vec<[f64; 2]>>,
     pub bounds: Aabb,
+    /// `Some` when this fill region was darkened or brightened from `base_color`.
+    pub shade: Option<FillShade>,
 }
 
 impl FillShape {
     pub fn new(id: ElementId, z_order: i64, color: Color, contours: Vec<Vec<[f64; 2]>>) -> Self {
+        Self::new_with_shade(id, z_order, color, contours, None)
+    }
+
+    pub fn new_with_shade(
+        id: ElementId,
+        z_order: i64,
+        color: Color,
+        contours: Vec<Vec<[f64; 2]>>,
+        shade: Option<FillShade>,
+    ) -> Self {
         let bounds = compute_contours_bounds(&contours);
         Self {
             id,
@@ -210,6 +232,39 @@ impl FillShape {
             color,
             contours,
             bounds,
+            shade,
+        }
+    }
+
+    /// Computes the target `(color, shade)` when applying `mode` to this fill.
+    ///
+    /// - Base fill (`shade == None`): transitions to `Darkened` or `Brightened`.
+    /// - Already shaded in `mode`'s direction: returns `None` (uniform shade, no double-shading).
+    /// - Shaded in the opposite direction: restores cleanly to the original `base_color` (`None`).
+    pub fn next_shade_state(&self, mode: ShadeMode) -> Option<(Color, Option<FillShade>)> {
+        match self.shade {
+            None => {
+                let new_color = self.color.shaded(mode);
+                if new_color == self.color {
+                    None
+                } else {
+                    Some((
+                        new_color,
+                        Some(FillShade {
+                            mode,
+                            base_color: self.color,
+                        }),
+                    ))
+                }
+            }
+            Some(existing) if existing.mode == mode => None,
+            Some(existing) => {
+                if existing.base_color == self.color {
+                    None
+                } else {
+                    Some((existing.base_color, None))
+                }
+            }
         }
     }
 
@@ -353,12 +408,81 @@ fn dist_sq_to_segment(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f
 }
 
 /// Unified canvas element stored in SQLite and indexed in the spatial R-tree.
-/// NOTE: Append new variants at the end to preserve `postcard` compatibility.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Serialized via `ElementWire` so unshaded fills stay byte-identical to v1 `.escr`
+/// files while shaded fills persist their `FillShade` metadata compatibly.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Element {
     Stroke(Stroke),
     Asset(AssetPlacement),
     Fill(FillShape),
+}
+
+#[derive(Serialize, Deserialize)]
+struct FillShapeWireV1 {
+    id: ElementId,
+    z_order: i64,
+    color: Color,
+    contours: Vec<Vec<[f64; 2]>>,
+    bounds: Aabb,
+}
+
+/// Wire format for `Element`.
+/// NOTE: Append new variants at the end to preserve `postcard` compatibility.
+#[derive(Serialize, Deserialize)]
+enum ElementWire {
+    Stroke(Stroke),
+    Asset(AssetPlacement),
+    Fill(FillShapeWireV1),
+    ShadedFill(FillShapeWireV1, FillShade),
+}
+
+impl Serialize for Element {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let wire = match self {
+            Element::Stroke(s) => ElementWire::Stroke(s.clone()),
+            Element::Asset(a) => ElementWire::Asset(a.clone()),
+            Element::Fill(f) => {
+                let v1 = FillShapeWireV1 {
+                    id: f.id,
+                    z_order: f.z_order,
+                    color: f.color,
+                    contours: f.contours.clone(),
+                    bounds: f.bounds,
+                };
+                match f.shade {
+                    None => ElementWire::Fill(v1),
+                    Some(shade) => ElementWire::ShadedFill(v1, shade),
+                }
+            }
+        };
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Element {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = ElementWire::deserialize(deserializer)?;
+        Ok(match wire {
+            ElementWire::Stroke(s) => Element::Stroke(s),
+            ElementWire::Asset(a) => Element::Asset(a),
+            ElementWire::Fill(v1) => Element::Fill(FillShape {
+                id: v1.id,
+                z_order: v1.z_order,
+                color: v1.color,
+                contours: v1.contours,
+                bounds: v1.bounds,
+                shade: None,
+            }),
+            ElementWire::ShadedFill(v1, shade) => Element::Fill(FillShape {
+                id: v1.id,
+                z_order: v1.z_order,
+                color: v1.color,
+                contours: v1.contours,
+                bounds: v1.bounds,
+                shade: Some(shade),
+            }),
+        })
+    }
 }
 
 impl Element {

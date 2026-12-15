@@ -9,6 +9,16 @@ pub const WHITE_BG: Color = Color::rgb(0xFF, 0xFF, 0xFF);
 /// Soft low-glare muted toned-paper background (readable with both dark and light ink).
 pub const MUTED_BG: Color = Color::rgb(0x9A, 0x98, 0x93);
 
+/// Default per-stroke shading step (20% toward black or white).
+pub const SHADE_STEP: f32 = 0.20;
+
+/// Shading operation applied by the Darken and Brighten brushes onto filled regions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ShadeMode {
+    Darken,
+    Brighten,
+}
+
 /// RGBA8 color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Color {
@@ -65,6 +75,54 @@ impl Color {
     /// choosing high-contrast grid lines and overlays on dark backgrounds).
     pub fn is_dark(self) -> bool {
         self.luma() < 128.0
+    }
+
+    /// Blends RGB channels toward black by `amount` (`0.0..=1.0`), preserving alpha.
+    /// Guarantees at least a 1-unit step on non-zero channels when `amount > 0.0`.
+    pub fn darken(self, amount: f32) -> Self {
+        let t = amount.clamp(0.0, 1.0);
+        let step = |c: u8| -> u8 {
+            if c == 0 || t <= 0.0 {
+                return c;
+            }
+            let scaled = (c as f32 * (1.0 - t)).round().clamp(0.0, 255.0) as u8;
+            scaled.min(c.saturating_sub(1))
+        };
+        Self {
+            r: step(self.r),
+            g: step(self.g),
+            b: step(self.b),
+            a: self.a,
+        }
+    }
+
+    /// Blends RGB channels toward white by `amount` (`0.0..=1.0`), preserving alpha.
+    /// Guarantees at least a 1-unit step on non-255 channels when `amount > 0.0`.
+    pub fn brighten(self, amount: f32) -> Self {
+        let t = amount.clamp(0.0, 1.0);
+        let step = |c: u8| -> u8 {
+            if c == 255 || t <= 0.0 {
+                return c;
+            }
+            let scaled = (c as f32 + (255.0 - c as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            scaled.max(c.saturating_add(1))
+        };
+        Self {
+            r: step(self.r),
+            g: step(self.g),
+            b: step(self.b),
+            a: self.a,
+        }
+    }
+
+    /// Applies one standard Darken or Brighten brush pass to this color.
+    pub fn shaded(self, mode: ShadeMode) -> Self {
+        match mode {
+            ShadeMode::Darken => self.darken(SHADE_STEP),
+            ShadeMode::Brighten => self.brighten(SHADE_STEP),
+        }
     }
 
     pub fn from_rgba_f32(r: f32, g: f32, b: f32, a: f32) -> Self {
@@ -190,5 +248,29 @@ mod tests {
         assert_eq!(Color::from_u32(c.to_u32()), c);
         assert_eq!(Color::from_hex("#c83e3799"), Some(c));
         assert_eq!(c.to_hex_rgb(), "#c83e37");
+    }
+
+    #[test]
+    fn darken_and_brighten_preserve_alpha_and_clamp_cleanly() {
+        let crimson = Color::rgba(200, 62, 55, 220);
+        let darker = crimson.shaded(ShadeMode::Darken);
+        let brighter = crimson.shaded(ShadeMode::Brighten);
+        assert_eq!(darker.a, 220);
+        assert_eq!(brighter.a, 220);
+        assert!(darker.luma() < crimson.luma());
+        assert!(brighter.luma() > crimson.luma());
+
+        // Extremes stay clamped cleanly; brightening pure black and darkening pure white work.
+        let black = Color::rgb(0, 0, 0);
+        assert_eq!(black.shaded(ShadeMode::Darken), black);
+        assert!(black.shaded(ShadeMode::Brighten).luma() > 0.0);
+
+        let white = Color::rgb(255, 255, 255);
+        assert_eq!(white.shaded(ShadeMode::Brighten), white);
+        assert!(white.shaded(ShadeMode::Darken).luma() < 255.0);
+
+        // Near-extremes still step monotonically by at least 1.
+        assert_eq!(Color::rgb(2, 1, 0).darken(0.05), Color::rgb(1, 0, 0));
+        assert_eq!(Color::rgb(253, 254, 255).brighten(0.05), Color::rgb(254, 255, 255));
     }
 }

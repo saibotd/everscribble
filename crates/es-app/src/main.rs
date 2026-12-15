@@ -371,6 +371,18 @@ fn build_ui(app: &gtk4::Application, cli_path: Option<&Path>) {
                         canvas.notify_ui();
                         return glib::Propagation::Stop;
                     }
+                    gdk::Key::d | gdk::Key::D => {
+                        state.borrow_mut().set_canvas_tool(CanvasTool::Darken);
+                        canvas.queue_draw();
+                        canvas.notify_ui();
+                        return glib::Propagation::Stop;
+                    }
+                    gdk::Key::l | gdk::Key::L => {
+                        state.borrow_mut().set_canvas_tool(CanvasTool::Brighten);
+                        canvas.queue_draw();
+                        canvas.notify_ui();
+                        return glib::Propagation::Stop;
+                    }
                     gdk::Key::e | gdk::Key::E => {
                         state.borrow_mut().set_canvas_tool(CanvasTool::Eraser);
                         canvas.queue_draw();
@@ -457,14 +469,28 @@ fn build_ui(app: &gtk4::Application, cli_path: Option<&Path>) {
                     gdk::Key::_5 => select_slot(&state, &canvas, 4),
                     gdk::Key::_6 => select_slot(&state, &canvas, 5),
                     gdk::Key::bracketleft => {
-                        let w = state.borrow().active_width() * 0.85;
+                        let w = {
+                            let st = state.borrow();
+                            if st.canvas_tool == CanvasTool::Fill {
+                                st.active_width() - 1.0
+                            } else {
+                                st.active_width() * 0.85
+                            }
+                        };
                         state.borrow_mut().set_active_width(w);
                         canvas.queue_draw();
                         canvas.notify_ui();
                         return glib::Propagation::Stop;
                     }
                     gdk::Key::bracketright => {
-                        let w = state.borrow().active_width() * 1.18;
+                        let w = {
+                            let st = state.borrow();
+                            if st.canvas_tool == CanvasTool::Fill {
+                                st.active_width() + 1.0
+                            } else {
+                                st.active_width() * 1.18
+                            }
+                        };
                         state.borrow_mut().set_active_width(w);
                         canvas.queue_draw();
                         canvas.notify_ui();

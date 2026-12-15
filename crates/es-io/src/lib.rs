@@ -537,15 +537,17 @@ mod tests {
         };
 
         // Outside the box -> Unenclosed
-        let out_res = flood_fill_strokes(&[&outer, &inner], &[], [-50.0, -50.0], &search, 512);
+        let out_res = flood_fill_strokes(&[&outer, &inner], &[], [-50.0, -50.0], &search, 512, 3.0);
         assert!(matches!(out_res, FloodFillOutcome::Unenclosed));
 
         // Directly on the stroke edge -> HitStroke
-        let stroke_res = flood_fill_strokes(&[&outer, &inner], &[], [100.0, 0.0], &search, 512);
+        let stroke_res =
+            flood_fill_strokes(&[&outer, &inner], &[], [100.0, 0.0], &search, 512, 3.0);
         assert!(matches!(stroke_res, FloodFillOutcome::HitStroke));
 
         // Inside the ring (between outer and inner box) -> Filled with 2 contours (outer + hole)
-        let ring_res = flood_fill_strokes(&[&outer, &inner], &[], [30.0, 30.0], &search, 512);
+        let ring_res =
+            flood_fill_strokes(&[&outer, &inner], &[], [30.0, 30.0], &search, 512, 3.0);
         let contours = match ring_res {
             FloodFillOutcome::Filled {
                 contours,
@@ -596,7 +598,7 @@ mod tests {
             max_x: 250.0,
             max_y: 250.0,
         };
-        let res = flood_fill_strokes(&[&thick_box], &[], [100.0, 100.0], &search, 600);
+        let res = flood_fill_strokes(&[&thick_box], &[], [100.0, 100.0], &search, 600, 3.0);
         let contours = match res {
             FloodFillOutcome::Filled { contours, .. } => contours,
             other => panic!("expected Filled, got {other:?}"),
@@ -615,23 +617,31 @@ mod tests {
             fill.bounds
         );
 
-        // Micro-gap test: leave a tiny ~2.5-unit (~5px) gap at the top-left corner -> should still fill!
+        // Micro-gap test: with base_width=4.0 at p=0.8 (cap radius ~2.66), starting at
+        // x=7.5 leaves a real ~2.2-unit (~4.4px) open gap at the top-left corner.
         let micro_gap_box = Stroke::new(
             ElementId(3),
             3,
             StrokeStyle::pen(Color::rgb(15, 15, 15), 4.0),
             vec![
-                StrokePoint::new(3.5, 0.0, 0.8, 0),
+                StrokePoint::new(7.5, 0.0, 0.8, 0),
                 StrokePoint::new(200.0, 0.0, 0.8, 10),
                 StrokePoint::new(200.0, 200.0, 0.8, 20),
                 StrokePoint::new(0.0, 200.0, 0.8, 30),
                 StrokePoint::new(0.0, 0.0, 0.8, 40),
             ],
         );
-        let gap_res = flood_fill_strokes(&[&micro_gap_box], &[], [100.0, 100.0], &search, 600);
+        let gap_res = flood_fill_strokes(&[&micro_gap_box], &[], [100.0, 100.0], &search, 600, 3.0);
         assert!(
             matches!(gap_res, FloodFillOutcome::Filled { .. }),
             "tiny freehand micro-gap should close cleanly, got {gap_res:?}"
+        );
+        // With gap_close = 0.0 (exact mode), the open micro-gap must stay Unenclosed!
+        let exact_res =
+            flood_fill_strokes(&[&micro_gap_box], &[], [100.0, 100.0], &search, 600, 0.0);
+        assert!(
+            matches!(exact_res, FloodFillOutcome::Unenclosed),
+            "exact mode (gap_close=0) must not bridge open gaps"
         );
 
         // Wide 25-unit open gap -> must still be rejected as Unenclosed!
@@ -647,10 +657,114 @@ mod tests {
                 StrokePoint::new(0.0, 0.0, 0.8, 40),
             ],
         );
-        let wide_res = flood_fill_strokes(&[&wide_gap_box], &[], [100.0, 100.0], &search, 600);
+        let wide_res = flood_fill_strokes(&[&wide_gap_box], &[], [100.0, 100.0], &search, 600, 3.0);
         assert!(
             matches!(wide_res, FloodFillOutcome::Unenclosed),
             "wide open gap must stay Unenclosed"
+        );
+    }
+
+    #[test]
+    fn gap_close_prevents_overspill_into_enclosing_shape_and_respects_adjacent_fills() {
+        // Big outer box [0..200]^2 containing an inner box [50..150]^2 that has a
+        // 6-unit gap at its top-left corner.
+        let outer = Stroke::new(
+            ElementId(1),
+            1,
+            StrokeStyle::pen(Color::rgb(20, 20, 20), 4.0),
+            vec![
+                StrokePoint::new(0.0, 0.0, 0.7, 0),
+                StrokePoint::new(200.0, 0.0, 0.7, 10),
+                StrokePoint::new(200.0, 200.0, 0.7, 20),
+                StrokePoint::new(0.0, 200.0, 0.7, 30),
+                StrokePoint::new(0.0, 0.0, 0.7, 40),
+            ],
+        );
+        let inner_gapped = Stroke::new(
+            ElementId(2),
+            2,
+            StrokeStyle::pen(Color::rgb(20, 20, 20), 4.0),
+            vec![
+                StrokePoint::new(56.0, 50.0, 0.7, 0),
+                StrokePoint::new(150.0, 50.0, 0.7, 10),
+                StrokePoint::new(150.0, 150.0, 0.7, 20),
+                StrokePoint::new(50.0, 150.0, 0.7, 30),
+                StrokePoint::new(50.0, 50.0, 0.7, 40),
+            ],
+        );
+        let search = Aabb {
+            min_x: -50.0,
+            min_y: -50.0,
+            max_x: 250.0,
+            max_y: 250.0,
+        };
+
+        // With gap_close = 8.0 world units, clicking inside inner_gapped must stay
+        // strictly inside [50..150]^2 instead of spilling into the outer [0..200]^2 box!
+        let closed_res = flood_fill_strokes(
+            &[&outer, &inner_gapped],
+            &[],
+            [100.0, 100.0],
+            &search,
+            600,
+            8.0,
+        );
+        let inner_fill = match closed_res {
+            FloodFillOutcome::Filled { contours, .. } => {
+                es_core::FillShape::new(ElementId(3), 0, Color::rgb(220, 80, 60), contours)
+            }
+            other => panic!("expected Filled, got {other:?}"),
+        };
+        assert!(inner_fill.hit_test(kurbo::Point::new(100.0, 100.0), 0.0));
+        assert!(
+            !inner_fill.hit_test(kurbo::Point::new(20.0, 20.0), 0.0),
+            "gap_close must prevent overspill into surrounding outer region"
+        );
+
+        // With gap_close = 0.0, the same click spills through the open gap into outer.
+        let open_res = flood_fill_strokes(
+            &[&outer, &inner_gapped],
+            &[],
+            [100.0, 100.0],
+            &search,
+            600,
+            0.0,
+        );
+        let spilled_fill = match open_res {
+            FloodFillOutcome::Filled { contours, .. } => {
+                es_core::FillShape::new(ElementId(4), 0, Color::rgb(220, 80, 60), contours)
+            }
+            other => panic!("expected Filled, got {other:?}"),
+        };
+        assert!(spilled_fill.hit_test(kurbo::Point::new(20.0, 20.0), 0.0));
+
+        // Adjacent barrier fill test: filling right next to an existing barrier_fill
+        // must NEVER overfill across the border into the existing fill.
+        let left_fill = es_core::FillShape::new(
+            ElementId(10),
+            0,
+            Color::rgb(40, 120, 220),
+            vec![vec![[0.0, 0.0], [100.0, 0.0], [100.0, 200.0], [0.0, 200.0]]],
+        );
+        let right_res = flood_fill_strokes(
+            &[&outer],
+            &[&left_fill],
+            [150.0, 100.0],
+            &search,
+            600,
+            3.0,
+        );
+        let right_fill = match right_res {
+            FloodFillOutcome::Filled { contours, .. } => {
+                es_core::FillShape::new(ElementId(11), 0, Color::rgb(80, 180, 80), contours)
+            }
+            other => panic!("expected Filled, got {other:?}"),
+        };
+        assert!(right_fill.hit_test(kurbo::Point::new(150.0, 100.0), 0.0));
+        assert!(
+            right_fill.bounds.min_x >= 99.0,
+            "new fill must not overfill across barrier_fill border at x=100, got {:?}",
+            right_fill.bounds
         );
     }
 }

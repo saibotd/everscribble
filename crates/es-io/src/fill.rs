@@ -23,9 +23,10 @@ pub enum FloodFillOutcome {
 }
 
 /// Rasterizes nearby strokes (and any non-seed barrier fills, such as carved
-/// stroke fragments) into a bounded mask buffer, runs a 4-connected scanline
-/// flood fill (with automatic micro-gap closing fallback for tiny freehand gaps),
-/// overfills/traps the flooded mask cleanly underneath the enclosing ink strokes,
+/// stroke fragments or neighboring fills) into bounded mask buffers, runs a
+/// 4-connected scanline flood fill with configurable `gap_close_world` gap
+/// closing, traps the flooded mask cleanly underneath enclosing ink strokes
+/// (without ever bleeding past thin/diagonal strokes or into neighboring fills),
 /// and extracts smooth simplified sub-pixel vector contours.
 pub fn flood_fill_strokes(
     strokes: &[&Stroke],
@@ -33,6 +34,7 @@ pub fn flood_fill_strokes(
     seed_world: [f64; 2],
     search_bounds: &Aabb,
     max_dim_px: u32,
+    gap_close_world: f64,
 ) -> FloodFillOutcome {
     if !search_bounds.is_valid()
         || !search_bounds.contains_point(seed_world[0], seed_world[1])
@@ -53,7 +55,7 @@ pub fn flood_fill_strokes(
     let sx = w as f64 / bw;
     let sy = h as f64 / bh;
 
-    let Some(mut pixmap) = Pixmap::new(w, h) else {
+    let Some(mut stroke_pixmap) = Pixmap::new(w, h) else {
         return FloodFillOutcome::Unenclosed;
     };
 
@@ -73,11 +75,26 @@ pub fn flood_fill_strokes(
     paint.set_color_rgba8(255, 255, 255, 255);
 
     for stroke in strokes {
-        rasterize_bezpath(&mut pixmap, &stroke.outline(), &paint, FillRule::Winding, transform);
+        rasterize_bezpath(
+            &mut stroke_pixmap,
+            &stroke.outline(),
+            &paint,
+            FillRule::Winding,
+            transform,
+        );
     }
-    for fill in barrier_fills {
-        rasterize_bezpath(&mut pixmap, &fill.outline(), &paint, FillRule::EvenOdd, transform);
-    }
+
+    let fill_pixmap = if barrier_fills.is_empty() {
+        None
+    } else {
+        let mut fp = Pixmap::new(w, h);
+        if let Some(ref mut pix) = fp {
+            for fill in barrier_fills {
+                rasterize_bezpath(pix, &fill.outline(), &paint, FillRule::EvenOdd, transform);
+            }
+        }
+        fp
+    };
 
     let seed_x = ((seed_world[0] - search_bounds.min_x) * sx).floor() as i64;
     let seed_y = ((seed_world[1] - search_bounds.min_y) * sy).floor() as i64;
@@ -89,17 +106,29 @@ pub fn flood_fill_strokes(
 
     let w_usize = w as usize;
     let h_usize = h as usize;
-    let data = pixmap.data();
+    let stroke_data = stroke_pixmap.data();
+    let fill_data = fill_pixmap.as_ref().map(|p| p.data());
 
     // Direct click on solid ink core -> recolor that stroke instead of flood-filling.
-    if data[(sy_u * w_usize + sx_u) * 4 + 3] >= 96 {
+    if stroke_data[(sy_u * w_usize + sx_u) * 4 + 3] >= 96 {
         return FloodFillOutcome::HitStroke;
     }
 
-    // Build binary barrier mask (alpha >= 48 catches thin strokes & anti-aliased edges cleanly).
-    let mut barrier = vec![0u8; w_usize * h_usize];
-    for i in 0..(w_usize * h_usize) {
-        if data[i * 4 + 3] >= 48 {
+    // Build separate stroke vs combined flood-barrier masks:
+    // - `stroke_barrier` (alpha >= 24) catches thin/zoomed-out ink strokes reliably
+    //   and defines the ONLY pixels that overfill trapping is allowed to enter.
+    // - `barrier` also includes neighboring `barrier_fills` (alpha >= 48) as hard
+    //   walls that neither the flood nor overfill trapping may ever cross.
+    let len = w_usize * h_usize;
+    let mut stroke_barrier = vec![0u8; len];
+    let mut barrier = vec![0u8; len];
+    for i in 0..len {
+        let is_stroke = stroke_data[i * 4 + 3] >= 24;
+        let is_fill = fill_data.map(|d| d[i * 4 + 3] >= 48).unwrap_or(false);
+        if is_stroke {
+            stroke_barrier[i] = 1;
+            barrier[i] = 1;
+        } else if is_fill {
             barrier[i] = 1;
         }
     }
@@ -108,30 +137,42 @@ pub fn flood_fill_strokes(
         return FloodFillOutcome::HitStroke;
     }
 
-    // Pass 1: exact scanline flood fill on unmodified barriers.
-    let mut mask = if let Some(m) = scanline_flood(&barrier, w_usize, h_usize, sx_u, sy_u) {
-        m
-    } else {
-        // Pass 2: close tiny freehand hairline gaps (~5-6px) with a 3px barrier dilation
-        // and retry flood fill. If enclosed now, expand back cleanly to the real ink walls
-        // while staying bounded across the bridged gap!
-        let closed = dilate_binary(&barrier, w_usize, h_usize, 3);
-        if closed[sy_u * w_usize + sx_u] != 0 {
-            return FloodFillOutcome::Unenclosed;
+    // Gap-closing dilation radius derived from user-controlled `gap_close_world`.
+    // Running gap closing FIRST (when > 0) prevents fills inside an inner shape
+    // with a small gap from leaking out into a larger enclosing outer shape!
+    let gap_px = (gap_close_world.max(0.0) * sx.max(sy)).min(48.0);
+    let dilate_r = (gap_px * 0.5).round() as usize;
+
+    let mut mask = if dilate_r > 0 {
+        let closed = dilate_binary(&barrier, w_usize, h_usize, dilate_r);
+        if closed[sy_u * w_usize + sx_u] == 0 {
+            let Some(mut m) = scanline_flood(&closed, w_usize, h_usize, sx_u, sy_u) else {
+                return FloodFillOutcome::Unenclosed;
+            };
+            // Symmetrically recover the dilated margin back to real walls and
+            // exact gap midlines without bulging past bridged gaps.
+            recover_from_dilation(&mut m, &closed, &barrier, w_usize, h_usize, dilate_r);
+            m
+        } else {
+            // Clicked inside a narrow enclosed corridor narrower than `2 * dilate_r`:
+            // fall back cleanly to exact unmodified barriers.
+            let Some(m) = scanline_flood(&barrier, w_usize, h_usize, sx_u, sy_u) else {
+                return FloodFillOutcome::Unenclosed;
+            };
+            m
         }
-        let Some(mut m) = scanline_flood(&closed, w_usize, h_usize, sx_u, sy_u) else {
+    } else {
+        let Some(m) = scanline_flood(&barrier, w_usize, h_usize, sx_u, sy_u) else {
             return FloodFillOutcome::Unenclosed;
         };
-        // Recover the 3px margin inside `closed` without leaking past the gap bridge.
-        overfill_into_barriers(&mut m, &closed, w_usize, h_usize, 3);
         m
     };
 
-    // Overfill / trap the flooded mask up to 4 pixels deep *inside* the enclosing
-    // barrier strokes (stopping before the outer skin of every stroke so color
-    // NEVER pokes out the far side of thin lines, while completely eliminating
-    // white anti-aliasing halos and tight-corner gaps when placed behind the ink!).
-    overfill_into_barriers(&mut mask, &barrier, w_usize, h_usize, 4);
+    // Trap the flooded mask up to 4 pixels deep strictly *inside* enclosing ink
+    // strokes (`stroke_barrier`), protecting the 8-connected outer skin of every
+    // stroke and treating neighboring `barrier_fills` as hard exterior walls so
+    // color never bleeds outside thin/diagonal lines or into adjacent fills.
+    overfill_into_barriers(&mut mask, &stroke_barrier, w_usize, h_usize, 4);
 
     let filled_pixels = mask.iter().filter(|&&v| v != 0).count();
     if filled_pixels < 4 {
@@ -285,30 +326,33 @@ fn dilate_binary(src: &[u8], w: usize, h: usize, steps: usize) -> Vec<u8> {
     cur
 }
 
-/// Expands `mask` up to `max_grow` pixels deep into `barrier` pixels using a
-/// simultaneous inside-vs-outside Voronoi wavefront.
+/// Symmetrically recovers the `steps`-pixel dilated empty margin inside `closed`
+/// back to real `barrier` walls using an 8-connected inside-vs-outside Voronoi
+/// wavefront (matching `dilate_binary`'s 8-connected metric).
 ///
-/// Because unfilled exterior pixels (`owner = 2`) claim the outer skin of every
-/// stroke first on wave 1, the overfill tucks neatly underneath both thin and
-/// thick strokes (up to their centerline or `max_grow` pixels) without ever
-/// bleeding past the far side of any stroke.
-fn overfill_into_barriers(
+/// Real `barrier` pixels (`owner = 3`) block both waves so outside never steals
+/// interior margins across thin lines, while inside and outside meet dead-center
+/// across bridged open gaps with zero outward bulge.
+fn recover_from_dilation(
     mask: &mut [u8],
+    closed: &[u8],
     barrier: &[u8],
     w: usize,
     h: usize,
-    max_grow: usize,
+    steps: usize,
 ) {
-    if max_grow == 0 {
+    if steps == 0 {
         return;
     }
 
-    // 0 = unclaimed barrier pixel, 1 = inside / overfill, 2 = outside / protected outer skin
+    // 0 = dilated empty margin, 1 = inside, 2 = outside, 3 = hard real barrier
     let mut owner = vec![0u8; w * h];
     for i in 0..(w * h) {
         if mask[i] != 0 {
             owner[i] = 1;
-        } else if barrier[i] == 0 {
+        } else if barrier[i] != 0 {
+            owner[i] = 3;
+        } else if closed[i] == 0 {
             owner[i] = 2;
         }
     }
@@ -323,9 +367,143 @@ fn overfill_into_barriers(
             if owner[idx] != 0 {
                 continue;
             }
-            let nbs = [idx - 1, idx + 1, idx - w, idx + w];
+            let nbs = [
+                idx - w - 1,
+                idx - w,
+                idx - w + 1,
+                idx - 1,
+                idx + 1,
+                idx + w - 1,
+                idx + w,
+                idx + w + 1,
+            ];
             let touches_out = nbs.iter().any(|&n| owner[n] == 2);
             let touches_in = nbs.iter().any(|&n| owner[n] == 1);
+            if touches_out {
+                outside_frontier.push((x, y));
+            } else if touches_in {
+                inside_frontier.push((x, y));
+            }
+        }
+    }
+
+    for &(x, y) in &outside_frontier {
+        owner[y * w + x] = 2;
+    }
+    for &(x, y) in &inside_frontier {
+        let idx = y * w + x;
+        if owner[idx] == 0 {
+            owner[idx] = 1;
+            mask[idx] = 1;
+        }
+    }
+
+    for _step in 1..steps {
+        if inside_frontier.is_empty() {
+            break;
+        }
+        let mut next_out = Vec::new();
+        for &(x, y) in &outside_frontier {
+            for (nx, ny) in [
+                (x - 1, y - 1),
+                (x, y - 1),
+                (x + 1, y - 1),
+                (x - 1, y),
+                (x + 1, y),
+                (x - 1, y + 1),
+                (x, y + 1),
+                (x + 1, y + 1),
+            ] {
+                if nx == 0 || ny == 0 || nx >= w - 1 || ny >= h - 1 {
+                    continue;
+                }
+                let nidx = ny * w + nx;
+                if owner[nidx] == 0 {
+                    owner[nidx] = 2;
+                    next_out.push((nx, ny));
+                }
+            }
+        }
+        let mut next_in = Vec::new();
+        for &(x, y) in &inside_frontier {
+            for (nx, ny) in [
+                (x - 1, y - 1),
+                (x, y - 1),
+                (x + 1, y - 1),
+                (x - 1, y),
+                (x + 1, y),
+                (x - 1, y + 1),
+                (x, y + 1),
+                (x + 1, y + 1),
+            ] {
+                if nx == 0 || ny == 0 || nx >= w - 1 || ny >= h - 1 {
+                    continue;
+                }
+                let nidx = ny * w + nx;
+                if owner[nidx] == 0 {
+                    owner[nidx] = 1;
+                    mask[nidx] = 1;
+                    next_in.push((nx, ny));
+                }
+            }
+        }
+        outside_frontier = next_out;
+        inside_frontier = next_in;
+    }
+}
+
+/// Expands `mask` up to `max_grow` pixels deep into `stroke_barrier` pixels using a
+/// simultaneous inside-vs-outside Voronoi wavefront.
+///
+/// Wave 1 checks 8-connected neighbors for exterior pixels (`owner = 2`, which
+/// includes both empty exterior canvas and any neighboring `barrier_fills`),
+/// protecting the full 8-connected outer skin of every stroke — even thin 45°
+/// diagonals and sharp corners — so color never bleeds outside lines or into
+/// adjacent fills.
+fn overfill_into_barriers(
+    mask: &mut [u8],
+    stroke_barrier: &[u8],
+    w: usize,
+    h: usize,
+    max_grow: usize,
+) {
+    if max_grow == 0 {
+        return;
+    }
+
+    // 0 = unclaimed stroke pixel, 1 = inside / overfill, 2 = outside / protected outer skin
+    let mut owner = vec![0u8; w * h];
+    for i in 0..(w * h) {
+        if mask[i] != 0 {
+            owner[i] = 1;
+        } else if stroke_barrier[i] == 0 {
+            owner[i] = 2;
+        }
+    }
+
+    let mut inside_frontier: Vec<(usize, usize)> = Vec::new();
+    let mut outside_frontier: Vec<(usize, usize)> = Vec::new();
+
+    for y in 1..(h - 1) {
+        let row = y * w;
+        for x in 1..(w - 1) {
+            let idx = row + x;
+            if owner[idx] != 0 {
+                continue;
+            }
+            let nbs8 = [
+                idx - w - 1,
+                idx - w,
+                idx - w + 1,
+                idx - 1,
+                idx + 1,
+                idx + w - 1,
+                idx + w,
+                idx + w + 1,
+            ];
+            let touches_out = nbs8.iter().any(|&n| owner[n] == 2);
+            let nbs4 = [idx - 1, idx + 1, idx - w, idx + w];
+            let touches_in = nbs4.iter().any(|&n| owner[n] == 1);
             if touches_out {
                 outside_frontier.push((x, y));
             } else if touches_in {
