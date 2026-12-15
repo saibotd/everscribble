@@ -21,7 +21,7 @@
     <ul>
       <li>Infinite 64-bit vector canvas with smooth zoom-to-cursor and spatial culling</li>
       <li>Graphics tablet support with high-frequency stylus backlog, pressure sensitivity, tilt modulation, stylus eraser tip, barrel-button panning, and touchscreen palm rejection</li>
-      <li>Expressive vector tools: Pen, Brush, Calligraphy Quill, bounded Flood Fill (with interior holes), real-life Partial Vector Eraser, and Object Selector</li>
+      <li>Expressive vector tools: Pen, Brush, Calligraphy Quill, bounded Flood Fill (with interior holes and gap-closing control), Darken &amp; Brighten fill brushes, real-life Partial Vector Eraser, and Object Selector</li>
       <li>Self-contained SQLite .escr documents with toggleable autosave, per-document background, guide grid, custom 6-color palette, and persistent Timeline Explorer history</li>
       <li>Named Export Areas with remembered SVG paths, transparent SVG export, and PNG, JPEG, WebP, and SVG import</li>
     </ul>
@@ -75,6 +75,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.2.0" date="2026-12-15">
+      <url type="details">https://github.com/saibotd/everscribble/releases/tag/v0.2.0</url>
+      <description>
+        <p>Shading tools, Fill improvements, canvas backgrounds, and refreshed app icon:</p>
+        <ul>
+          <li>Added Darken (D) and Brighten (L) brush tools that apply strictly inside filled areas with uniform shading, non-overlapping carving, and automatic region unification</li>
+          <li>Wired the toolbar size slider, S/M/L presets, and [ / ] shortcuts to Fill gap closing (with a live gap-width cursor ring) and fixed fill overspill across gaps and adjacent fills</li>
+          <li>Added Muted toned-paper preset and custom canvas background color picker</li>
+          <li>Updated application icon and added a one-command Linux local install script (install.sh)</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-05">
       <url type="details">https://github.com/saibotd/everscribble/releases/tag/v0.1.1</url>
       <description>
