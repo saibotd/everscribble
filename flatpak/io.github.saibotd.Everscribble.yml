@@ -30,6 +30,6 @@ modules:
       - install -Dm644 assets/io.github.saibotd.Everscribble.metainfo.xml /app/share/metainfo/io.github.saibotd.Everscribble.metainfo.xml
     sources:
       - type: archive
-        url: https://github.com/saibotd/everscribble/archive/refs/tags/v0.1.1.tar.gz
-        sha256: 8f3983ca3b4612f85fc31edae9e9386a9aeb2363860ebc2a2653fa71a6a9b766
+        url: https://github.com/saibotd/everscribble/archive/refs/tags/v0.2.0.tar.gz
+        sha256: 85c62556da58b1c512de3ed3089f0165dc637a617b0458a2ef8565ffc23906df
       - cargo-sources.json
