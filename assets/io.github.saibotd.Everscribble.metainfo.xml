@@ -75,6 +75,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.2.1" date="2026-12-16">
+      <url type="details">https://github.com/saibotd/everscribble/releases/tag/v0.2.1</url>
+      <description>
+        <p>Refreshed shaded application icon.</p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-15">
       <url type="details">https://github.com/saibotd/everscribble/releases/tag/v0.2.0</url>
       <description>
