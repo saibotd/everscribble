@@ -689,7 +689,13 @@ impl RightSidebar {
         if cursor == 0 {
             start_btn.add_css_class("es-timeline-current");
         }
-        let start_lbl = gtk4::Label::new(Some("0. Initial empty canvas"));
+        let pruned_earlier = entries.first().map(|e| e.op_id > 1).unwrap_or(false);
+        let start_text = if pruned_earlier {
+            "0. Earliest kept state"
+        } else {
+            "0. Initial empty canvas"
+        };
+        let start_lbl = gtk4::Label::new(Some(start_text));
         start_lbl.set_xalign(0.0);
         start_btn.set_child(Some(&start_lbl));
         {

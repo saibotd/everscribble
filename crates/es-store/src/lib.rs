@@ -3,6 +3,7 @@
 mod schema;
 
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,6 +21,23 @@ use thiserror::Error;
 
 pub const DOC_EXT: &str = "escr";
 pub const LEGACY_DOODLE_EXT: &str = "doodle";
+
+/// Maximum number of undoable history entries (atomic ops + checkpoints) retained per document.
+pub const MAX_HISTORY_OPS: usize = 500;
+/// Maximum combined byte size of serialized `history_ops` payloads retained per document
+/// (prevents `.escr` bloat from large `ReplaceElements` transforms).
+pub const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
+/// Minimum number of most-recent entries always preserved even if their combined
+/// payload exceeds `MAX_HISTORY_BYTES`.
+pub const MIN_GUARANTEED_HISTORY_OPS: usize = 25;
+/// Number of most-recent operations kept at 1:1 full resolution before staggered coalescing.
+pub const RECENT_FULL_RES_OPS: usize = 100;
+/// Number of 1-step ops merged into a medium-resolution checkpoint.
+pub const MEDIUM_TIER_GROUP: usize = 10;
+/// Number of medium-resolution checkpoints kept before merging into deep checkpoints.
+pub const MEDIUM_TIER_BUCKETS: usize = 40;
+/// Number of medium-resolution checkpoints merged into one deep checkpoint (5 × 10 = 50 steps).
+pub const DEEP_TIER_GROUP: usize = 5;
 
 static WORKING_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -159,6 +177,12 @@ enum HistoryOp {
         removed_ids: Vec<ElementId>,
         added_ids: Vec<ElementId>,
     },
+    /// Staggered-resolution checkpoint coalescing multiple older consecutive ops.
+    /// Appended at the end of the enum for full postcard backwards-compatibility.
+    Batch {
+        step_count: u32,
+        ops: Vec<HistoryOp>,
+    },
 }
 
 /// Incremental change emitted after `undo()`, `redo()`, or `jump_to_op()` so
@@ -175,6 +199,7 @@ pub enum HistoryDelta {
     PaletteReplaced(Palette),
     UpsertArea(CanvasArea),
     RemoveArea(AreaId),
+    Batch(Vec<HistoryDelta>),
 }
 
 pub struct DocumentStore {
@@ -1489,6 +1514,7 @@ fn describe_op(conn: &Connection, op: &HistoryOp) -> String {
                 format!("{verb} {} fills", added_ids.len())
             }
         }
+        HistoryOp::Batch { step_count, .. } => format!("Checkpoint ({step_count} steps)"),
     }
 }
 
@@ -1589,6 +1615,10 @@ fn vacuum_into_atomic(conn: &Connection, dest: &Path) -> Result<()> {
 
 pub fn app_data_dir() -> PathBuf {
     data_dir()
+}
+
+pub fn app_config_dir() -> PathBuf {
+    config_dir()
 }
 
 fn cache_dir() -> PathBuf {
@@ -1825,7 +1855,21 @@ fn truncate_redo_tail(tx: &Transaction<'_>) -> Result<()> {
         tx.query_row("SELECT cursor_op_id FROM history_state WHERE id = 1", [], |r| {
             r.get(0)
         })?;
-    tx.execute("DELETE FROM history_ops WHERE op_id > ?1", params![cursor])?;
+    let mut dropped_elems = HashSet::new();
+    let mut dropped_areas = HashSet::new();
+    {
+        let mut stmt = tx.prepare("SELECT payload FROM history_ops WHERE op_id > ?1")?;
+        let rows = stmt.query_map(params![cursor], |r| r.get::<_, Vec<u8>>(0))?;
+        for r in rows {
+            if let Ok(op) = postcard::from_bytes::<HistoryOp>(&r?) {
+                op.collect_referenced_ids(&mut dropped_elems, &mut dropped_areas);
+            }
+        }
+    }
+    let deleted = tx.execute("DELETE FROM history_ops WHERE op_id > ?1", params![cursor])?;
+    if deleted > 0 {
+        gc_unreachable_soft_deleted(tx, &dropped_elems, &dropped_areas)?;
+    }
     Ok(())
 }
 
@@ -1840,6 +1884,556 @@ fn push_history_op(tx: &Transaction<'_>, op: &HistoryOp) -> Result<()> {
         "UPDATE history_state SET cursor_op_id = ?1 WHERE id = 1",
         params![op_id],
     )?;
+    coalesce_staggered_history_with_limits(
+        tx,
+        RECENT_FULL_RES_OPS,
+        MEDIUM_TIER_GROUP,
+        MEDIUM_TIER_BUCKETS,
+        DEEP_TIER_GROUP,
+    )?;
+    prune_history_with_limits(
+        tx,
+        MAX_HISTORY_OPS,
+        MAX_HISTORY_BYTES,
+        MIN_GUARANTEED_HISTORY_OPS,
+    )?;
+    Ok(())
+}
+
+impl HistoryOp {
+    fn step_count(&self) -> u32 {
+        match self {
+            HistoryOp::Batch { step_count, .. } => (*step_count).max(1),
+            _ => 1,
+        }
+    }
+
+    fn collect_referenced_ids(
+        &self,
+        elem_ids: &mut HashSet<ElementId>,
+        area_ids: &mut HashSet<AreaId>,
+    ) {
+        match self {
+            HistoryOp::AddElement { id } | HistoryOp::TransformAsset { id, .. } => {
+                elem_ids.insert(*id);
+            }
+            HistoryOp::DeleteElements { ids } => {
+                elem_ids.extend(ids.iter().copied());
+            }
+            HistoryOp::ReplaceElements { before, after } => {
+                elem_ids.extend(before.iter().chain(after.iter()).map(|e| e.id()));
+            }
+            HistoryOp::EraseCarve {
+                removed_ids,
+                added_ids,
+            }
+            | HistoryOp::ShadeFills {
+                removed_ids,
+                added_ids,
+                ..
+            } => {
+                elem_ids.extend(removed_ids.iter().chain(added_ids.iter()).copied());
+            }
+            HistoryOp::AddArea { id }
+            | HistoryOp::DeleteArea { id }
+            | HistoryOp::RenameArea { id, .. }
+            | HistoryOp::UpdateAreaBounds { id, .. } => {
+                area_ids.insert(*id);
+            }
+            HistoryOp::UpdatePalette { .. } | HistoryOp::ReplacePalette { .. } => {}
+            HistoryOp::Batch { ops, .. } => {
+                for inner in ops {
+                    inner.collect_referenced_ids(elem_ids, area_ids);
+                }
+            }
+        }
+    }
+}
+
+/// Staggered history compaction:
+/// - Newest `recent_full_res` rows stay at 1:1 full resolution.
+/// - Older 1-step ops are squashed in contiguous groups of `medium_group` into medium checkpoints.
+/// - Once more than `medium_buckets + deep_group - 1` medium checkpoints exist, the oldest
+///   contiguous `deep_group` medium checkpoints are squashed into a deep checkpoint.
+fn coalesce_staggered_history_with_limits(
+    tx: &Transaction<'_>,
+    recent_full_res: usize,
+    medium_group: usize,
+    medium_buckets: usize,
+    deep_group: usize,
+) -> Result<usize> {
+    if medium_group < 2 {
+        return Ok(0);
+    }
+
+    let total_rows: usize = tx
+        .query_row("SELECT COUNT(*) FROM history_ops", [], |r| {
+            r.get::<_, i64>(0)
+        })?
+        .max(0) as usize;
+    if total_rows < recent_full_res + medium_group {
+        return Ok(0);
+    }
+
+    let older_count = total_rows - recent_full_res;
+    let mut older_rows: Vec<(i64, HistoryOp)> = Vec::with_capacity(older_count);
+    {
+        let mut stmt = tx.prepare(
+            "SELECT op_id, payload FROM history_ops ORDER BY op_id ASC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![older_count as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        for r in rows {
+            let (op_id, bytes) = r?;
+            if let Ok(op) = postcard::from_bytes::<HistoryOp>(&bytes) {
+                older_rows.push((op_id, op));
+            }
+        }
+    }
+
+    let mut total_squashed = 0usize;
+
+    // Pass 1: Squash any contiguous run of `medium_group` fine (1-step) ops in the older prefix.
+    let mut i = 0usize;
+    while i < older_rows.len() {
+        if older_rows[i].1.step_count() == 1 {
+            let start = i;
+            while i < older_rows.len() && older_rows[i].1.step_count() == 1 {
+                i += 1;
+            }
+            let mut pos = start;
+            while pos + medium_group <= i {
+                let slice = &older_rows[pos..pos + medium_group];
+                squash_history_slice(tx, slice)?;
+                total_squashed += medium_group - 1;
+                pos += medium_group;
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    // Reload older prefix if Pass 1 mutated it and check Pass 2 (Medium -> Deep).
+    if deep_group >= 2 {
+        let deep_threshold = (medium_group * deep_group) as u32;
+        let current_total: usize = tx
+            .query_row("SELECT COUNT(*) FROM history_ops", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .max(0) as usize;
+        if current_total > recent_full_res {
+            let older_len = current_total - recent_full_res;
+            let mut older: Vec<(i64, HistoryOp)> = Vec::with_capacity(older_len);
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT op_id, payload FROM history_ops ORDER BY op_id ASC LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![older_len as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?;
+                for r in rows {
+                    let (op_id, bytes) = r?;
+                    if let Ok(op) = postcard::from_bytes::<HistoryOp>(&bytes) {
+                        older.push((op_id, op));
+                    }
+                }
+            }
+
+            let medium_indices: Vec<usize> = older
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, (_, op))| {
+                    let sc = op.step_count();
+                    if sc > 1 && sc < deep_threshold {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            if medium_indices.len() >= medium_buckets + deep_group {
+                // Find the oldest contiguous run of `deep_group` medium checkpoints.
+                let mut run_start = None;
+                let mut run_len = 0usize;
+                for (idx, (_, op)) in older.iter().enumerate() {
+                    let sc = op.step_count();
+                    if sc > 1 && sc < deep_threshold {
+                        if run_start.is_none() {
+                            run_start = Some(idx);
+                        }
+                        run_len += 1;
+                        if run_len == deep_group {
+                            let start = run_start.unwrap();
+                            squash_history_slice(tx, &older[start..start + deep_group])?;
+                            total_squashed += deep_group - 1;
+                            break;
+                        }
+                    } else {
+                        run_start = None;
+                        run_len = 0;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(total_squashed)
+}
+
+fn squash_history_slice(tx: &Transaction<'_>, slice: &[(i64, HistoryOp)]) -> Result<()> {
+    if slice.len() < 2 {
+        return Ok(());
+    }
+    let first_id = slice[0].0;
+    let last_id = slice[slice.len() - 1].0;
+    let total_steps: u32 = slice
+        .iter()
+        .map(|(_, op)| op.step_count())
+        .fold(0u32, |acc, s| acc.saturating_add(s));
+
+    let raw_ops: Vec<HistoryOp> = slice.iter().map(|(_, op)| op.clone()).collect();
+    let (compacted, ephemeral_elems) = compact_batch_ops(raw_ops);
+
+    if compacted.is_empty() {
+        tx.execute(
+            "DELETE FROM history_ops WHERE op_id >= ?1 AND op_id <= ?2",
+            params![first_id, last_id],
+        )?;
+    } else {
+        let batch = HistoryOp::Batch {
+            step_count: total_steps.max(1),
+            ops: compacted,
+        };
+        let payload = postcard::to_allocvec(&batch)?;
+        tx.execute(
+            "UPDATE history_ops SET payload = ?1 WHERE op_id = ?2",
+            params![payload, last_id],
+        )?;
+        tx.execute(
+            "DELETE FROM history_ops WHERE op_id >= ?1 AND op_id < ?2",
+            params![first_id, last_id],
+        )?;
+    }
+
+    if !ephemeral_elems.is_empty() {
+        gc_unreachable_soft_deleted(tx, &ephemeral_elems, &HashSet::new())?;
+    }
+    Ok(())
+}
+
+/// Flattens nested batches, cancels elements that were both created and deleted within
+/// the batch, and collapses adjacent repeated edits on the same target.
+fn compact_batch_ops(ops: Vec<HistoryOp>) -> (Vec<HistoryOp>, HashSet<ElementId>) {
+    // 1. Flatten nested batches.
+    let mut flat = Vec::with_capacity(ops.len());
+    for op in ops {
+        match op {
+            HistoryOp::Batch { ops: inner, .. } => flat.extend(inner),
+            other => flat.push(other),
+        }
+    }
+
+    // 2. Identify ephemeral elements (created AND deleted within this batch).
+    let mut created = HashSet::new();
+    let mut deleted = HashSet::new();
+    for op in &flat {
+        match op {
+            HistoryOp::AddElement { id } => {
+                created.insert(*id);
+            }
+            HistoryOp::DeleteElements { ids } => {
+                deleted.extend(ids.iter().copied());
+            }
+            HistoryOp::EraseCarve {
+                removed_ids,
+                added_ids,
+            }
+            | HistoryOp::ShadeFills {
+                removed_ids,
+                added_ids,
+                ..
+            } => {
+                created.extend(added_ids.iter().copied());
+                deleted.extend(removed_ids.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    let ephemeral: HashSet<ElementId> = created.intersection(&deleted).copied().collect();
+
+    // 3. Strip ephemeral elements from all ops, dropping empty ops.
+    let mut cleaned = Vec::with_capacity(flat.len());
+    for op in flat {
+        if ephemeral.is_empty() {
+            cleaned.push(op);
+            continue;
+        }
+        match op {
+            HistoryOp::AddElement { id } => {
+                if !ephemeral.contains(&id) {
+                    cleaned.push(HistoryOp::AddElement { id });
+                }
+            }
+            HistoryOp::DeleteElements { mut ids } => {
+                ids.retain(|id| !ephemeral.contains(id));
+                if !ids.is_empty() {
+                    cleaned.push(HistoryOp::DeleteElements { ids });
+                }
+            }
+            HistoryOp::TransformAsset {
+                id,
+                old_rect,
+                new_rect,
+            } => {
+                if !ephemeral.contains(&id) {
+                    cleaned.push(HistoryOp::TransformAsset {
+                        id,
+                        old_rect,
+                        new_rect,
+                    });
+                }
+            }
+            HistoryOp::ReplaceElements {
+                mut before,
+                mut after,
+            } => {
+                before.retain(|e| !ephemeral.contains(&e.id()));
+                after.retain(|e| !ephemeral.contains(&e.id()));
+                if !before.is_empty() || !after.is_empty() {
+                    cleaned.push(HistoryOp::ReplaceElements { before, after });
+                }
+            }
+            HistoryOp::EraseCarve {
+                mut removed_ids,
+                mut added_ids,
+            } => {
+                removed_ids.retain(|id| !ephemeral.contains(id));
+                added_ids.retain(|id| !ephemeral.contains(id));
+                if !removed_ids.is_empty() || !added_ids.is_empty() {
+                    cleaned.push(HistoryOp::EraseCarve {
+                        removed_ids,
+                        added_ids,
+                    });
+                }
+            }
+            HistoryOp::ShadeFills {
+                darken,
+                mut removed_ids,
+                mut added_ids,
+            } => {
+                removed_ids.retain(|id| !ephemeral.contains(id));
+                added_ids.retain(|id| !ephemeral.contains(id));
+                if !removed_ids.is_empty() || !added_ids.is_empty() {
+                    cleaned.push(HistoryOp::ShadeFills {
+                        darken,
+                        removed_ids,
+                        added_ids,
+                    });
+                }
+            }
+            other => cleaned.push(other),
+        }
+    }
+
+    // 4. Collapse adjacent repeated edits on the exact same target.
+    let mut collapsed: Vec<HistoryOp> = Vec::with_capacity(cleaned.len());
+    for op in cleaned {
+        match (collapsed.last_mut(), op) {
+            (
+                Some(HistoryOp::TransformAsset {
+                    id: prev_id,
+                    new_rect: prev_new,
+                    ..
+                }),
+                HistoryOp::TransformAsset { id, new_rect, .. },
+            ) if *prev_id == id => {
+                *prev_new = new_rect;
+            }
+            (
+                Some(HistoryOp::UpdatePalette {
+                    slot: prev_slot,
+                    new_rgba: prev_new,
+                    ..
+                }),
+                HistoryOp::UpdatePalette { slot, new_rgba, .. },
+            ) if *prev_slot == slot => {
+                *prev_new = new_rgba;
+            }
+            (
+                Some(HistoryOp::RenameArea {
+                    id: prev_id,
+                    new_name: prev_new,
+                    ..
+                }),
+                HistoryOp::RenameArea { id, new_name, .. },
+            ) if *prev_id == id => {
+                *prev_new = new_name;
+            }
+            (
+                Some(HistoryOp::UpdateAreaBounds {
+                    id: prev_id,
+                    new_rect: prev_new,
+                    ..
+                }),
+                HistoryOp::UpdateAreaBounds { id, new_rect, .. },
+            ) if *prev_id == id => {
+                *prev_new = new_rect;
+            }
+            (
+                Some(HistoryOp::ReplaceElements {
+                    after: prev_after, ..
+                }),
+                HistoryOp::ReplaceElements { before, after },
+            ) if same_element_id_set(prev_after, &before) => {
+                *prev_after = after;
+            }
+            (_, op) => collapsed.push(op),
+        }
+    }
+
+    (collapsed, ephemeral)
+}
+
+fn same_element_id_set(a: &[Element], b: &[Element]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let set_a: HashSet<ElementId> = a.iter().map(|e| e.id()).collect();
+    b.iter().all(|e| set_a.contains(&e.id()))
+}
+
+/// Prunes the oldest `history_ops` rows exceeding either `max_ops` or `max_bytes`,
+/// while always preserving at least `min_ops` most-recent entries. Also garbage-collects
+/// soft-deleted elements, areas, and assets that are no longer reachable from any
+/// remaining history operation.
+fn prune_history_with_limits(
+    tx: &Transaction<'_>,
+    max_ops: usize,
+    max_bytes: usize,
+    min_ops: usize,
+) -> Result<usize> {
+    let cutoff_op_id: Option<i64> = {
+        let mut stmt =
+            tx.prepare("SELECT op_id, LENGTH(payload) FROM history_ops ORDER BY op_id DESC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut kept_count = 0usize;
+        let mut kept_bytes = 0usize;
+        let mut cutoff = None;
+        for r in rows {
+            let (op_id, len) = r?;
+            let len = len.max(0) as usize;
+            let within_budget =
+                kept_count < min_ops || (kept_count < max_ops && kept_bytes + len <= max_bytes);
+            if within_budget {
+                kept_count += 1;
+                kept_bytes = kept_bytes.saturating_add(len);
+            } else {
+                cutoff = Some(op_id);
+                break;
+            }
+        }
+        cutoff
+    };
+
+    let Some(cutoff) = cutoff_op_id else {
+        return Ok(0);
+    };
+
+    let mut dropped_elems = HashSet::new();
+    let mut dropped_areas = HashSet::new();
+    {
+        let mut stmt = tx.prepare("SELECT payload FROM history_ops WHERE op_id <= ?1")?;
+        let rows = stmt.query_map(params![cutoff], |r| r.get::<_, Vec<u8>>(0))?;
+        for r in rows {
+            if let Ok(op) = postcard::from_bytes::<HistoryOp>(&r?) {
+                op.collect_referenced_ids(&mut dropped_elems, &mut dropped_areas);
+            }
+        }
+    }
+
+    let pruned = tx.execute("DELETE FROM history_ops WHERE op_id <= ?1", params![cutoff])?;
+    if pruned > 0 {
+        gc_unreachable_soft_deleted(tx, &dropped_elems, &dropped_areas)?;
+    }
+    Ok(pruned)
+}
+
+fn gc_unreachable_soft_deleted(
+    tx: &Transaction<'_>,
+    candidate_elems: &HashSet<ElementId>,
+    candidate_areas: &HashSet<AreaId>,
+) -> Result<()> {
+    if candidate_elems.is_empty() && candidate_areas.is_empty() {
+        return Ok(());
+    }
+
+    let mut live_elems = HashSet::new();
+    let mut live_areas = HashSet::new();
+    {
+        let mut stmt = tx.prepare("SELECT payload FROM history_ops")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        for r in rows {
+            if let Ok(op) = postcard::from_bytes::<HistoryOp>(&r?) {
+                op.collect_referenced_ids(&mut live_elems, &mut live_areas);
+            }
+        }
+    }
+
+    let mut purged_any_element = false;
+    for id in candidate_elems {
+        if !live_elems.contains(id) {
+            let n = tx.execute(
+                "DELETE FROM elements WHERE id = ?1 AND deleted = 1",
+                params![id.0],
+            )?;
+            if n > 0 {
+                tx.execute("DELETE FROM elements_rtree WHERE id = ?1", params![id.0])?;
+                purged_any_element = true;
+            }
+        }
+    }
+
+    for id in candidate_areas {
+        if !live_areas.contains(id) {
+            tx.execute(
+                "DELETE FROM areas WHERE id = ?1 AND deleted = 1",
+                params![id.0],
+            )?;
+        }
+    }
+
+    if purged_any_element {
+        gc_orphaned_assets(tx)?;
+    }
+
+    Ok(())
+}
+
+fn gc_orphaned_assets(tx: &Transaction<'_>) -> Result<()> {
+    let mut used_hashes = HashSet::new();
+    {
+        let mut stmt = tx.prepare("SELECT data FROM elements WHERE kind = 'asset'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))?;
+        for r in rows {
+            if let Ok(Element::Asset(a)) = postcard::from_bytes::<Element>(&r?) {
+                used_hashes.insert(a.asset_hash);
+            }
+        }
+    }
+
+    let all_hashes: Vec<String> = {
+        let mut stmt = tx.prepare("SELECT hash FROM assets")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+
+    for hash in all_hashes {
+        if !used_hashes.contains(&hash) {
+            tx.execute("DELETE FROM assets WHERE hash = ?1", params![hash])?;
+        }
+    }
     Ok(())
 }
 
@@ -1970,6 +2564,13 @@ fn apply_op_inverse(tx: &Transaction<'_>, op: HistoryOp) -> Result<HistoryDelta>
                 None => Ok(HistoryDelta::RemoveArea(id)),
             }
         }
+        HistoryOp::Batch { ops, .. } => {
+            let mut deltas = Vec::with_capacity(ops.len());
+            for inner in ops.into_iter().rev() {
+                deltas.push(apply_op_inverse(tx, inner)?);
+            }
+            Ok(HistoryDelta::Batch(deltas))
+        }
     }
 }
 
@@ -2091,6 +2692,13 @@ fn apply_op_forward(tx: &Transaction<'_>, op: HistoryOp) -> Result<HistoryDelta>
                 Some(a) => Ok(HistoryDelta::UpsertArea(a)),
                 None => Ok(HistoryDelta::RemoveArea(id)),
             }
+        }
+        HistoryOp::Batch { ops, .. } => {
+            let mut deltas = Vec::with_capacity(ops.len());
+            for inner in ops {
+                deltas.push(apply_op_forward(tx, inner)?);
+            }
+            Ok(HistoryDelta::Batch(deltas))
         }
     }
 }
@@ -2505,5 +3113,199 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smart_history_pruning_enforces_count_and_byte_limits_and_gcs_deleted_rows() {
+        let mut store = DocumentStore::open_in_memory().unwrap();
+        let style = StrokeStyle::pen(Color::rgb(20, 20, 20), 3.0);
+        let pts = vec![
+            StrokePoint::new(0.0, 0.0, 0.5, 0),
+            StrokePoint::new(20.0, 15.0, 0.7, 10),
+        ];
+
+        // Add a stroke and immediately delete it (op 1 = add, op 2 = delete).
+        let deleted_elem = store.add_stroke(style, pts.clone()).unwrap();
+        store.delete_elements(&[deleted_elem.id]).unwrap();
+
+        // Add 10 more active strokes (ops 3..=12).
+        for _ in 0..10 {
+            store.add_stroke(style, pts.clone()).unwrap();
+        }
+        assert_eq!(store.list_timeline().unwrap().1.len(), 12);
+
+        // Soft-deleted element still exists while its delete op is in history.
+        let raw_deleted_before: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM elements WHERE id = ?1",
+                params![deleted_elem.id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_deleted_before, 1);
+
+        // Prune with max_ops = 5 -> drops ops 1..=7, keeping ops 8..=12.
+        {
+            let tx = store.conn.transaction().unwrap();
+            let pruned = prune_history_with_limits(&tx, 5, MAX_HISTORY_BYTES, 2).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(pruned, 7);
+        }
+
+        // Only 5 history ops remain, all 10 active strokes are still intact,
+        // and the unreachable soft-deleted stroke has been garbage-collected!
+        assert_eq!(store.list_timeline().unwrap().1.len(), 5);
+        assert_eq!(store.load_all_active_elements().unwrap().len(), 10);
+        let raw_deleted_after: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM elements WHERE id = ?1",
+                params![deleted_elem.id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_deleted_after, 0);
+
+        // Byte-budget pruning still respects the min_ops safety floor (e.g. min_ops = 3 with tiny 1-byte cap).
+        {
+            let tx = store.conn.transaction().unwrap();
+            let pruned = prune_history_with_limits(&tx, 100, 1, 3).unwrap();
+            tx.commit().unwrap();
+            assert_eq!(pruned, 2);
+        }
+        assert_eq!(store.list_timeline().unwrap().1.len(), 3);
+    }
+
+    #[test]
+    fn redo_tail_truncation_gcs_unreachable_undone_strokes() {
+        let mut store = DocumentStore::open_in_memory().unwrap();
+        let style = StrokeStyle::pen(Color::rgb(20, 20, 20), 3.0);
+        let pts = vec![
+            StrokePoint::new(0.0, 0.0, 0.5, 0),
+            StrokePoint::new(30.0, 10.0, 0.7, 10),
+        ];
+
+        let _s1 = store.add_stroke(style, pts.clone()).unwrap();
+        let _s2 = store.add_stroke(style, pts.clone()).unwrap();
+        assert!(store.undo().unwrap().is_some()); // s2 is now soft-deleted in redo tail
+
+        // Inserting s3 truncates the redo tail (dropping s2's AddElement op) and GCs s2.
+        let _s3 = store.add_stroke(style, pts).unwrap();
+
+        let total_rows: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM elements", [], |r| r.get(0))
+            .unwrap();
+        let deleted_rows: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM elements WHERE deleted = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(total_rows, 2);
+        assert_eq!(deleted_rows, 0);
+    }
+
+    #[test]
+    fn staggered_coalescing_squashes_medium_and_deep_tiers_and_roundtrips_undo_redo() {
+        let mut store = DocumentStore::open_in_memory().unwrap();
+        let style = StrokeStyle::pen(Color::rgb(20, 20, 20), 3.0);
+        let pts = vec![
+            StrokePoint::new(0.0, 0.0, 0.5, 0),
+            StrokePoint::new(25.0, 10.0, 0.7, 10),
+        ];
+
+        // Add 20 strokes (ops 1..=20).
+        for _ in 0..20 {
+            store.add_stroke(style, pts.clone()).unwrap();
+        }
+        assert_eq!(store.load_all_active_elements().unwrap().len(), 20);
+
+        // Coalesce with recent=4, medium_group=4, medium_buckets=1, deep_group=2:
+        // Older prefix has 16 fine ops -> 4 medium checkpoints (4 steps each),
+        // then oldest 2 medium checkpoints merge into 1 deep checkpoint (8 steps)!
+        // Resulting rows: [8-step deep, 4-step med, 4-step med, 1, 1, 1, 1] = 7 rows.
+        {
+            let tx = store.conn.transaction().unwrap();
+            let squashed = coalesce_staggered_history_with_limits(&tx, 4, 4, 1, 2).unwrap();
+            tx.commit().unwrap();
+            assert!(squashed > 0);
+        }
+
+        let (_, entries) = store.list_timeline().unwrap();
+        assert_eq!(entries.len(), 7);
+        assert_eq!(entries[0].label, "Checkpoint (8 steps)");
+        assert_eq!(entries[1].label, "Checkpoint (4 steps)");
+        assert_eq!(entries[2].label, "Checkpoint (4 steps)");
+        assert_eq!(entries[3].label, "Pen stroke");
+
+        // Undo the 4 fine steps one by one -> 16 active elements remain.
+        for expected in (16..20).rev() {
+            assert!(store.undo().unwrap().is_some());
+            assert_eq!(store.load_all_active_elements().unwrap().len(), expected);
+        }
+        // Undo 1st medium checkpoint (4 steps) -> 12 active.
+        assert!(store.undo().unwrap().is_some());
+        assert_eq!(store.load_all_active_elements().unwrap().len(), 12);
+        // Undo 2nd medium checkpoint (4 steps) -> 8 active.
+        assert!(store.undo().unwrap().is_some());
+        assert_eq!(store.load_all_active_elements().unwrap().len(), 8);
+        // Undo deep checkpoint (8 steps) -> 0 active!
+        assert!(store.undo().unwrap().is_some());
+        assert_eq!(store.load_all_active_elements().unwrap().len(), 0);
+        assert!(store.undo().unwrap().is_none());
+
+        // Redo all 7 entries back to 20 active elements!
+        for _ in 0..7 {
+            assert!(store.redo().unwrap().is_some());
+        }
+        assert_eq!(store.load_all_active_elements().unwrap().len(), 20);
+        assert!(store.redo().unwrap().is_none());
+    }
+
+    #[test]
+    fn batch_compaction_cancels_ephemeral_elements_and_gcs_them() {
+        let mut store = DocumentStore::open_in_memory().unwrap();
+        let style = StrokeStyle::pen(Color::rgb(20, 20, 20), 3.0);
+        let pts = vec![
+            StrokePoint::new(0.0, 0.0, 0.5, 0),
+            StrokePoint::new(25.0, 10.0, 0.7, 10),
+        ];
+
+        // Ops 1..=2: create + delete an ephemeral stroke. Ops 3..=4: two keeper strokes.
+        let ephemeral = store.add_stroke(style, pts.clone()).unwrap();
+        store.delete_elements(&[ephemeral.id]).unwrap();
+        store.add_stroke(style, pts.clone()).unwrap();
+        store.add_stroke(style, pts.clone()).unwrap();
+        // Plus 2 recent strokes so ops 1..=4 fall into the older prefix.
+        store.add_stroke(style, pts.clone()).unwrap();
+        store.add_stroke(style, pts).unwrap();
+
+        {
+            let tx = store.conn.transaction().unwrap();
+            coalesce_staggered_history_with_limits(&tx, 2, 4, 10, 5).unwrap();
+            tx.commit().unwrap();
+        }
+
+        // Ephemeral stroke was cancelled out of the checkpoint AND garbage-collected!
+        let eph_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM elements WHERE id = ?1",
+                params![ephemeral.id.0],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(eph_count, 0);
+        assert_eq!(store.load_all_active_elements().unwrap().len(), 4);
+
+        // Undoing everything still cleanly reaches 0 active elements and redoing reaches 4.
+        while store.undo().unwrap().is_some() {}
+        assert_eq!(store.load_all_active_elements().unwrap().len(), 0);
+        while store.redo().unwrap().is_some() {}
+        assert_eq!(store.load_all_active_elements().unwrap().len(), 4);
     }
 }

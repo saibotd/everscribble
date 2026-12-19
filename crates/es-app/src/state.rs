@@ -1927,6 +1927,11 @@ impl AppState {
                     self.selected_area = None;
                 }
             }
+            HistoryDelta::Batch(deltas) => {
+                for d in deltas {
+                    self.apply_history_delta(d);
+                }
+            }
         }
     }
 
