@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: ISC
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod bindings;
 mod canvas;

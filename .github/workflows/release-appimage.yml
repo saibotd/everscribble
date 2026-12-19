@@ -1,4 +1,4 @@
-name: Release Linux Artifacts
+name: Release Artifacts
 
 on:
   push:
@@ -100,7 +100,7 @@ jobs:
           sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
           ls -lh "${PKG}.tar.gz" "${PKG}.tar.gz.sha256"
 
-      - name: Upload release artifacts
+      - name: Upload Linux release artifacts
         uses: actions/upload-artifact@v7
         with:
           name: Everscribble-${{ github.ref_name }}-x86_64-Linux
@@ -110,13 +110,121 @@ jobs:
             everscribble-*-x86_64-linux-gnu.tar.gz
             everscribble-*-x86_64-linux-gnu.tar.gz.sha256
 
+  build-windows:
+    name: Build Windows Release (x86_64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup MSYS2 (UCRT64 + GTK4 + Rust)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-hicolor-icon-theme
+            zip
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package portable Windows ZIP
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME}"
+          PKG="Everscribble-${VERSION}-x86_64-windows"
+          STAGE="dist/${PKG}"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}"
+
+          cp target/release/everscribble.exe "${STAGE}/"
+          cp LICENSE README.md "${STAGE}/"
+
+          # Bundle GLib helpers required on Windows
+          for helper in gspawn-win64-helper.exe gspawn-win64-helper-console.exe gdbus.exe; do
+            if [ -f "/ucrt64/bin/${helper}" ]; then
+              cp "/ucrt64/bin/${helper}" "${STAGE}/"
+            fi
+          done
+
+          # Bundle GLib schemas
+          mkdir -p "${STAGE}/share/glib-2.0/schemas"
+          cp /ucrt64/share/glib-2.0/schemas/*.xml "${STAGE}/share/glib-2.0/schemas/" || true
+          glib-compile-schemas "${STAGE}/share/glib-2.0/schemas"
+
+          # Bundle Adwaita & hicolor icon themes for symbolic UI icons
+          mkdir -p "${STAGE}/share/icons"
+          cp -r /ucrt64/share/icons/Adwaita "${STAGE}/share/icons/"
+          cp -r /ucrt64/share/icons/hicolor "${STAGE}/share/icons/"
+
+          # Bundle gdk-pixbuf loaders (PNG, JPEG, SVG, etc.) with relative cache paths
+          PIXBUF_VER=$(ls /ucrt64/lib/gdk-pixbuf-2.0 | head -n 1)
+          mkdir -p "${STAGE}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders"
+          cp /ucrt64/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders/*.dll \
+            "${STAGE}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders/"
+          gdk-pixbuf-query-loaders | sed 's|.*/lib/gdk-pixbuf-2.0/|lib/gdk-pixbuf-2.0/|g' \
+            > "${STAGE}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders.cache"
+
+          # Collect all required UCRT64 DLL dependencies for the exe and pixbuf loaders
+          copy_deps() {
+            local target="$1"
+            ldd "$target" | awk '/=> \/ucrt64\/bin\// {print $3}' | while read -r dll; do
+              if [ -f "$dll" ] && [ ! -f "${STAGE}/$(basename "$dll")" ]; then
+                cp "$dll" "${STAGE}/"
+              fi
+            done
+          }
+
+          copy_deps "${STAGE}/everscribble.exe"
+          for loader in "${STAGE}/lib/gdk-pixbuf-2.0/${PIXBUF_VER}/loaders/"*.dll; do
+            copy_deps "$loader"
+          done
+          # Second pass for any transitive DLLs
+          for dll in "${STAGE}/"*.dll; do
+            copy_deps "$dll"
+          done
+
+          (cd dist && zip -r -q "../${PKG}.zip" "${PKG}")
+          sha256sum "${PKG}.zip" > "${PKG}.zip.sha256"
+          ls -lh "${PKG}.zip" "${PKG}.zip.sha256"
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: Everscribble-${{ github.ref_name }}-x86_64-Windows
+          path: |
+            Everscribble-*-x86_64-windows.zip
+            Everscribble-*-x86_64-windows.zip.sha256
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
-          files: |
-            Everscribble-*-x86_64.AppImage
-            Everscribble-*-x86_64.AppImage.sha256
-            everscribble-*-x86_64-linux-gnu.tar.gz
-            everscribble-*-x86_64-linux-gnu.tar.gz.sha256
+          files: release-files/*
