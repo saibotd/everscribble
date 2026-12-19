@@ -75,6 +75,12 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.3.1" date="2026-12-19">
+      <url type="details">https://github.com/saibotd/everscribble/releases/tag/v0.3.1</url>
+      <description>
+        <p>Added portable Windows (x86_64) release builds and refreshed screenshots.</p>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-19">
       <url type="details">https://github.com/saibotd/everscribble/releases/tag/v0.3.0</url>
       <description>
