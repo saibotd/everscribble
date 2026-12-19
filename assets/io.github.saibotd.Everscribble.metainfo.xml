@@ -75,6 +75,18 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.3.0" date="2026-12-19">
+      <url type="details">https://github.com/saibotd/everscribble/releases/tag/v0.3.0</url>
+      <description>
+        <ul>
+          <li>Added cursor-centered radial tool menu (hold-and-flick or tap-to-toggle via Space or pen barrel button).</li>
+          <li>Added Settings → Input Bindings dialog with live keyboard, mouse, and pen button capture and one-click unbind.</li>
+          <li>Simplified bottom toolbar with active tool label, wider brush-size slider, and live px readout.</li>
+          <li>Simplified Export Areas sidebar with smooth animated pan on title click and a dedicated Edit Area dialog.</li>
+          <li>Added staggered history compaction (1:1 recent steps, 10-step and 50-step older checkpoints) with automatic GC.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-16">
       <url type="details">https://github.com/saibotd/everscribble/releases/tag/v0.2.1</url>
       <description>
