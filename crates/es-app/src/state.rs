@@ -20,6 +20,9 @@ use es_store::{DocumentStore, HistoryDelta, NewFillSpec, TimelineEntry, UiState}
 use gtk4::{gdk, glib, gsk};
 use kurbo::{PathEl, Point, Vec2};
 
+use crate::bindings::{BindableAction, InputBindings};
+use crate::radial::{RadialHit, RadialMenuState};
+
 /// World-space dimension of each zoomed-out LOD tile chunk.
 pub const CHUNK_WORLD_SIZE: f64 = 1024.0;
 /// Visible element threshold above which strokes render via cached LOD chunks.
@@ -143,6 +146,8 @@ pub struct AppState {
     pub cursor_in_canvas: bool,
     pub cursor_screen: (f64, f64),
     pub cursor_tilt: (f32, f32),
+    pub radial_menu: Option<RadialMenuState>,
+    pub bindings: InputBindings,
 
     pub show_debug_hud: bool,
     pub last_pressure: f32,
@@ -225,6 +230,8 @@ impl AppState {
             cursor_in_canvas: false,
             cursor_screen: (0.0, 0.0),
             cursor_tilt: (0.0, 0.0),
+            radial_menu: None,
+            bindings: InputBindings::load(),
             show_debug_hud: false,
             last_pressure: 0.0,
             last_visible_count: 0,
@@ -291,6 +298,7 @@ impl AppState {
         self.active_stroke = None;
         self.eraser_active = false;
         self.erase_session = None;
+        self.radial_menu = None;
         self.spatial = SpatialIndex::bulk_load(spatial_entries);
         self.path_cache = path_cache;
         self.texture_cache.clear();
@@ -572,6 +580,112 @@ impl AppState {
     pub fn select_palette_slot(&mut self, slot: usize) {
         self.ui.active_slot = slot.min(5);
         let _ = self.store.save_ui_state(&self.ui);
+    }
+
+    pub fn open_radial_menu(&mut self, vw: f64, vh: f64) -> bool {
+        let (rx, ry) = if self.cursor_in_canvas {
+            self.cursor_screen
+        } else {
+            (vw * 0.5, vh * 0.5)
+        };
+        self.open_radial_menu_at(rx, ry, vw, vh)
+    }
+
+    pub fn open_radial_menu_at(&mut self, rx: f64, ry: f64, vw: f64, vh: f64) -> bool {
+        if self.is_actively_interacting() {
+            return false;
+        }
+        self.radial_menu = Some(RadialMenuState::open_at(rx, ry, vw, vh));
+        true
+    }
+
+    pub fn close_radial_menu(&mut self) -> bool {
+        self.radial_menu.take().is_some()
+    }
+
+    pub fn apply_radial_hit(&mut self, hit: RadialHit) -> bool {
+        if let Some(tool) = hit.tool() {
+            self.set_canvas_tool(tool);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Executes a non-hold `BindableAction` that operates on `AppState`.
+    /// Returns `true` if handled.
+    pub fn execute_bindable_action(&mut self, action: BindableAction, vw: f64, vh: f64) -> bool {
+        if let Some(tool) = action.as_canvas_tool() {
+            self.set_canvas_tool(tool);
+            return true;
+        }
+        match action {
+            BindableAction::BrushSmaller => {
+                let w = if self.canvas_tool == CanvasTool::Fill {
+                    self.active_width() - 1.0
+                } else {
+                    self.active_width() * 0.85
+                };
+                self.set_active_width(w);
+                true
+            }
+            BindableAction::BrushLarger => {
+                let w = if self.canvas_tool == CanvasTool::Fill {
+                    self.active_width() + 1.0
+                } else {
+                    self.active_width() * 1.18
+                };
+                self.set_active_width(w);
+                true
+            }
+            BindableAction::ToggleGrid => {
+                let next = !self.doc_settings.grid_enabled;
+                self.set_grid_enabled(next);
+                true
+            }
+            BindableAction::ToggleAreas => {
+                if self.doc_settings.sidebar_open
+                    && self.doc_settings.sidebar_tab == SidebarTab::Areas
+                {
+                    self.set_sidebar_open(false);
+                } else {
+                    self.set_sidebar_tab(SidebarTab::Areas);
+                }
+                true
+            }
+            BindableAction::ToggleTimeline => {
+                if self.doc_settings.sidebar_open
+                    && self.doc_settings.sidebar_tab == SidebarTab::Timeline
+                {
+                    self.set_sidebar_open(false);
+                } else {
+                    self.set_sidebar_tab(SidebarTab::Timeline);
+                }
+                true
+            }
+            BindableAction::ZoomReset => {
+                self.ui.camera.reset_zoom();
+                self.save_ui_state();
+                true
+            }
+            BindableAction::ZoomIn => {
+                self.ui.camera.zoom_at(1.2, vw * 0.5, vh * 0.5, vw, vh);
+                self.save_ui_state();
+                true
+            }
+            BindableAction::ZoomOut => {
+                self.ui
+                    .camera
+                    .zoom_at(1.0 / 1.2, vw * 0.5, vh * 0.5, vw, vh);
+                self.save_ui_state();
+                true
+            }
+            BindableAction::ToggleDebugHud => {
+                self.show_debug_hud = !self.show_debug_hud;
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn edit_palette_slot(&mut self, slot: usize, color: Color) {

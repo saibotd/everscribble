@@ -23,8 +23,8 @@ pub fn themed_image(candidates: &[&str], pixel_size: i32) -> gtk4::Image {
 }
 
 /// Renders one of our crisp bundled 16x16 symbolic drawing-tool SVGs at 2x
-/// HiDPI tinted to `fg` (the active GTK theme foreground color).
-pub fn tool_image(svg: &str, pixel_size: i32, fg: gdk::RGBA) -> gtk4::Image {
+/// HiDPI into a `gdk::MemoryTexture` tinted to `fg`.
+pub fn tool_texture(svg: &str, pixel_size: i32, fg: gdk::RGBA) -> Option<gdk::MemoryTexture> {
     let fg_hex = format!(
         "#{:02x}{:02x}{:02x}",
         (fg.red().clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -33,25 +33,20 @@ pub fn tool_image(svg: &str, pixel_size: i32, fg: gdk::RGBA) -> gtk4::Image {
     );
     let tinted = svg.replace("currentColor", &fg_hex);
     let target = (pixel_size * 2).clamp(16, 64) as u32;
-    if let Ok(rgba) = rasterize_svg_rgba(tinted.as_bytes(), target, target) {
-        let format = if rgba.premultiplied {
-            gdk::MemoryFormat::R8g8b8a8Premultiplied
-        } else {
-            gdk::MemoryFormat::R8g8b8a8
-        };
-        let bytes = glib::Bytes::from_owned(rgba.bytes);
-        let tex = gdk::MemoryTexture::new(
-            rgba.width as i32,
-            rgba.height as i32,
-            format,
-            &bytes,
-            (rgba.width * 4) as usize,
-        );
-        let img = gtk4::Image::from_paintable(Some(&tex));
-        img.set_pixel_size(pixel_size);
-        return img;
-    }
-    gtk4::Image::new()
+    let rgba = rasterize_svg_rgba(tinted.as_bytes(), target, target).ok()?;
+    let format = if rgba.premultiplied {
+        gdk::MemoryFormat::R8g8b8a8Premultiplied
+    } else {
+        gdk::MemoryFormat::R8g8b8a8
+    };
+    let bytes = glib::Bytes::from_owned(rgba.bytes);
+    Some(gdk::MemoryTexture::new(
+        rgba.width as i32,
+        rgba.height as i32,
+        format,
+        &bytes,
+        (rgba.width * 4) as usize,
+    ))
 }
 
 pub const ICON_PEN_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">

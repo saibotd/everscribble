@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: ISC
 
+mod bindings;
 mod canvas;
 mod dialogs;
 mod icons;
+mod radial;
 mod sidebar;
 mod state;
 mod toolbar;
@@ -11,15 +13,16 @@ use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 
-use es_core::{CanvasTool, SidebarTab};
+use es_core::SidebarTab;
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib};
 
+use crate::bindings::BindableAction;
 use crate::canvas::CanvasWidget;
 use crate::dialogs::{
     open_doc_settings_dialog, open_document_dialog, open_export_svg_dialog, open_import_dialog,
-    open_palette_editor_dialog, paste_image_from_clipboard, save_as_document_dialog,
-    trigger_save_document,
+    open_input_bindings_dialog, open_palette_editor_dialog, paste_image_from_clipboard,
+    save_as_document_dialog, trigger_save_document,
 };
 use crate::sidebar::RightSidebar;
 use crate::state::AppState;
@@ -347,66 +350,6 @@ fn build_ui(app: &gtk4::Application, cli_path: Option<&Path>) {
                 }
             } else {
                 match key {
-                    gdk::Key::p | gdk::Key::P => {
-                        state.borrow_mut().set_canvas_tool(CanvasTool::Pen);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::b | gdk::Key::B => {
-                        state.borrow_mut().set_canvas_tool(CanvasTool::Brush);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::c | gdk::Key::C => {
-                        state.borrow_mut().set_canvas_tool(CanvasTool::Calligraphy);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::f | gdk::Key::F => {
-                        state.borrow_mut().set_canvas_tool(CanvasTool::Fill);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::d | gdk::Key::D => {
-                        state.borrow_mut().set_canvas_tool(CanvasTool::Darken);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::l | gdk::Key::L => {
-                        state.borrow_mut().set_canvas_tool(CanvasTool::Brighten);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::e | gdk::Key::E => {
-                        state.borrow_mut().set_canvas_tool(CanvasTool::Eraser);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::s | gdk::Key::S => {
-                        state.borrow_mut().set_canvas_tool(CanvasTool::Select);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::h | gdk::Key::H => {
-                        state.borrow_mut().set_canvas_tool(CanvasTool::Hand);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::a | gdk::Key::A => {
-                        state.borrow_mut().set_canvas_tool(CanvasTool::Area);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
                     gdk::Key::Delete | gdk::Key::BackSpace => {
                         if state.borrow_mut().delete_selected_elements() {
                             canvas.queue_draw();
@@ -415,6 +358,11 @@ fn build_ui(app: &gtk4::Application, cli_path: Option<&Path>) {
                         }
                     }
                     gdk::Key::Escape => {
+                        if state.borrow_mut().close_radial_menu() {
+                            canvas.queue_draw();
+                            canvas.notify_ui();
+                            return glib::Propagation::Stop;
+                        }
                         let had_sel = !state.borrow().selected_elements.is_empty();
                         if had_sel {
                             state.borrow_mut().selected_elements.clear();
@@ -427,128 +375,125 @@ fn build_ui(app: &gtk4::Application, cli_path: Option<&Path>) {
                             return glib::Propagation::Stop;
                         }
                     }
-                    gdk::Key::v | gdk::Key::V => {
-                        let (open, tab) = {
-                            let s = state.borrow();
-                            (s.doc_settings.sidebar_open, s.doc_settings.sidebar_tab)
-                        };
-                        if open && tab == SidebarTab::Areas {
-                            state.borrow_mut().set_sidebar_open(false);
-                        } else {
-                            state.borrow_mut().set_sidebar_tab(SidebarTab::Areas);
-                        }
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::t | gdk::Key::T => {
-                        let (open, tab) = {
-                            let s = state.borrow();
-                            (s.doc_settings.sidebar_open, s.doc_settings.sidebar_tab)
-                        };
-                        if open && tab == SidebarTab::Timeline {
-                            state.borrow_mut().set_sidebar_open(false);
-                        } else {
-                            state.borrow_mut().set_sidebar_tab(SidebarTab::Timeline);
-                        }
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::g | gdk::Key::G => {
-                        let next = !state.borrow().doc_settings.grid_enabled;
-                        state.borrow_mut().set_grid_enabled(next);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
                     gdk::Key::_1 => select_slot(&state, &canvas, 0),
                     gdk::Key::_2 => select_slot(&state, &canvas, 1),
                     gdk::Key::_3 => select_slot(&state, &canvas, 2),
                     gdk::Key::_4 => select_slot(&state, &canvas, 3),
                     gdk::Key::_5 => select_slot(&state, &canvas, 4),
                     gdk::Key::_6 => select_slot(&state, &canvas, 5),
-                    gdk::Key::bracketleft => {
-                        let w = {
-                            let st = state.borrow();
-                            if st.canvas_tool == CanvasTool::Fill {
-                                st.active_width() - 1.0
-                            } else {
-                                st.active_width() * 0.85
-                            }
-                        };
-                        state.borrow_mut().set_active_width(w);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::bracketright => {
-                        let w = {
-                            let st = state.borrow();
-                            if st.canvas_tool == CanvasTool::Fill {
-                                st.active_width() + 1.0
-                            } else {
-                                st.active_width() * 1.18
-                            }
-                        };
-                        state.borrow_mut().set_active_width(w);
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::_0 => {
-                        {
-                            let mut st = state.borrow_mut();
-                            st.ui.camera.reset_zoom();
-                            st.save_ui_state();
-                        }
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::plus | gdk::Key::equal => {
-                        let vw = canvas.width() as f64;
-                        let vh = canvas.height() as f64;
-                        {
-                            let mut st = state.borrow_mut();
-                            st.ui.camera.zoom_at(1.2, vw * 0.5, vh * 0.5, vw, vh);
-                            st.save_ui_state();
-                        }
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::minus => {
-                        let vw = canvas.width() as f64;
-                        let vh = canvas.height() as f64;
-                        {
-                            let mut st = state.borrow_mut();
-                            st.ui.camera.zoom_at(1.0 / 1.2, vw * 0.5, vh * 0.5, vw, vh);
-                            st.save_ui_state();
-                        }
-                        canvas.queue_draw();
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::Tab => {
-                        let vis = !toolbar.root.is_visible();
-                        toolbar.root.set_visible(vis);
-                        return glib::Propagation::Stop;
-                    }
-                    gdk::Key::F3 => {
-                        let mut st = state.borrow_mut();
-                        st.show_debug_hud = !st.show_debug_hud;
-                        drop(st);
-                        canvas.notify_ui();
-                        return glib::Propagation::Stop;
-                    }
                     _ => {}
+                }
+            }
+
+            // User-configurable key bindings (Tools, Brush Size, View toggles, Zoom, HUD)
+            let matched_action = state.borrow().bindings.find_key_action(key, mods);
+            if let Some(action) = matched_action {
+                if action == BindableAction::ToggleToolbar {
+                    let vis = !toolbar.root.is_visible();
+                    toolbar.root.set_visible(vis);
+                    return glib::Propagation::Stop;
+                }
+                let vw = canvas.width() as f64;
+                let vh = canvas.height() as f64;
+                if state.borrow_mut().execute_bindable_action(action, vw, vh) {
+                    canvas.queue_draw();
+                    canvas.notify_ui();
+                    return glib::Propagation::Stop;
                 }
             }
             glib::Propagation::Proceed
         });
     }
     window.add_controller(key_ctrl);
+
+    // Radial menu key controller (Capture phase so the bound key — e.g. Space —
+    // opens the radial menu even if a toolbar button currently holds focus, while
+    // still yielding to text entries and open popovers).
+    let radial_key_ctrl = gtk4::EventControllerKey::new();
+    radial_key_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    {
+        let state = app_state.clone();
+        let canvas = canvas.clone();
+        let window = window.clone();
+        radial_key_ctrl.connect_key_pressed(move |_, key, _keycode, mods| {
+            let blocked_by_focus = gtk4::prelude::GtkWindowExt::focus(&window)
+                .map(|w| {
+                    w.is::<gtk4::Entry>()
+                        || w.is::<gtk4::Text>()
+                        || w.is::<gtk4::SpinButton>()
+                        || w.ancestor(gtk4::Popover::static_type()).is_some()
+                })
+                .unwrap_or(false);
+            if blocked_by_focus {
+                return glib::Propagation::Proceed;
+            }
+
+            let matches_radial = state
+                .borrow()
+                .bindings
+                .matches_action_key(BindableAction::RadialMenu, key, mods);
+            if !matches_radial {
+                return glib::Propagation::Proceed;
+            }
+
+            let mut st = state.borrow_mut();
+            if let Some(ref menu) = st.radial_menu {
+                if menu.trigger_held {
+                    // Ignore OS key-repeat while holding the trigger key.
+                    return glib::Propagation::Stop;
+                }
+                // Fresh trigger press while open in click-mode -> close.
+                st.close_radial_menu();
+                drop(st);
+                canvas.queue_draw();
+                canvas.notify_ui();
+                return glib::Propagation::Stop;
+            }
+
+            let vw = canvas.width() as f64;
+            let vh = canvas.height() as f64;
+            if st.open_radial_menu(vw, vh) {
+                drop(st);
+                canvas.grab_focus();
+                canvas.queue_draw();
+                canvas.notify_ui();
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+    }
+    {
+        let state = app_state.clone();
+        let canvas = canvas.clone();
+        radial_key_ctrl.connect_key_released(move |_, key, _keycode, _mods| {
+            let mut st = state.borrow_mut();
+            if !st
+                .bindings
+                .matches_action_key_release(BindableAction::RadialMenu, key)
+            {
+                return;
+            }
+            let Some(ref mut menu) = st.radial_menu else {
+                return;
+            };
+            if !menu.trigger_held {
+                return;
+            }
+            menu.trigger_held = false;
+            let hovered = menu.hovered;
+            if hovered.tool().is_some() {
+                st.radial_menu = None;
+                st.apply_radial_hit(hovered);
+                drop(st);
+                canvas.queue_draw();
+                canvas.notify_ui();
+            } else {
+                drop(st);
+                canvas.queue_draw();
+            }
+        });
+    }
+    window.add_controller(radial_key_ctrl);
 
     // Periodically flush autosave changes from the cached WAL working copy to
     // the target `.escr` file while idle, keeping the user's folder free of
@@ -653,6 +598,12 @@ fn build_menubar_model() -> gio::Menu {
     view_menu.append_section(None, &view_zoom);
     root.append_submenu(Some("_View"), &view_menu);
 
+    // Settings menu
+    let settings_menu = gio::Menu::new();
+    settings_menu.append(Some("Input Bindings…"), Some("win.app-bindings"));
+    settings_menu.append(Some("Document Settings…"), Some("win.doc-settings"));
+    root.append_submenu(Some("_Settings"), &settings_menu);
+
     root
 }
 
@@ -672,6 +623,7 @@ fn register_window_actions(
     app.set_accels_for_action("win.file-export-all", &["<Primary>e"]);
     app.set_accels_for_action("win.file-quit", &["<Primary>q"]);
     app.set_accels_for_action("win.doc-settings", &["<Primary>comma"]);
+    app.set_accels_for_action("win.app-bindings", &["<Primary><Shift>comma"]);
     app.set_accels_for_action("win.view-fullscreen", &["F11"]);
 
     // Stateful File -> Autosave toggle
@@ -810,6 +762,13 @@ fn register_window_actions(
         let canvas = canvas.clone();
         let state = state.clone();
         move || open_doc_settings_dialog(&window, &canvas, state.clone())
+    });
+
+    add_action(window, "app-bindings", {
+        let window = window.clone();
+        let canvas = canvas.clone();
+        let state = state.clone();
+        move || open_input_bindings_dialog(&window, &canvas, state.clone())
     });
 
     add_action(window, "doc-palette", {

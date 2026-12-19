@@ -10,6 +10,8 @@ use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 use gtk4::{gdk, gio, glib, graphene, gsk};
 
+use crate::bindings::{BindableAction, is_stylus_input};
+use crate::radial::{RadialIconCache, draw_radial_menu};
 use crate::state::{AppState, CHUNK_CACHE_THRESHOLD, CHUNK_WORLD_SIZE};
 
 mod imp {
@@ -19,7 +21,7 @@ mod imp {
     pub struct CanvasWidget {
         pub state: RefCell<Option<Rc<RefCell<AppState>>>>,
         pub drag_last: Cell<(f64, f64)>,
-        /// 0 = none, 1 = pan, 2 = pointer-draw, 3 = area-draft, 4 = select, 5 = pointer-erase
+        /// 0 = none, 1 = pan, 2 = pointer-draw, 3 = area-draft, 4 = select, 5 = pointer-erase, 6 = radial-hold
         pub drag_mode: Cell<u8>,
         /// Stylus pan last screen coordinate (Hand tool or pen barrel button).
         pub stylus_pan_last: Cell<Option<(f64, f64)>>,
@@ -28,6 +30,7 @@ mod imp {
         pub last_cursor: Cell<Option<&'static str>>,
         pub ui_callback: RefCell<Option<Box<dyn Fn()>>>,
         pub camera_save_timer: RefCell<Option<glib::SourceId>>,
+        pub radial_icons: RefCell<RadialIconCache>,
     }
 
     #[glib::object_subclass]
@@ -364,8 +367,16 @@ mod imp {
                 );
             }
 
-            // 6. Live zoom-accurate brush-size cursor overlay.
-            if state.cursor_in_canvas {
+            // 6. Live zoom-accurate brush-size cursor overlay (or Space radial menu).
+            if let Some(ref menu) = state.radial_menu {
+                draw_radial_menu(
+                    &widget,
+                    snapshot,
+                    &state,
+                    menu,
+                    &mut self.radial_icons.borrow_mut(),
+                );
+            } else if state.cursor_in_canvas {
                 draw_brush_cursor(snapshot, &state, &cam);
             }
         }
@@ -850,7 +861,9 @@ impl CanvasWidget {
             return;
         };
         let st = state_rc.borrow();
-        let cursor_name = if st.is_panning {
+        let cursor_name = if st.radial_menu.is_some() {
+            "default"
+        } else if st.is_panning {
             "grabbing"
         } else if st.eraser_active {
             "none"
@@ -912,18 +925,22 @@ impl CanvasWidget {
                     let mut st = state.borrow_mut();
                     st.cursor_in_canvas = true;
                     st.cursor_screen = (x, y);
-                    (
-                        st.eraser_active
-                            || st.canvas_tool.as_stroke_tool().is_some()
-                            || matches!(
-                                st.canvas_tool,
-                                CanvasTool::Eraser
-                                    | CanvasTool::Fill
-                                    | CanvasTool::Darken
-                                    | CanvasTool::Brighten
-                            ),
-                        st.canvas_tool == CanvasTool::Area,
-                    )
+                    if let Some(ref mut menu) = st.radial_menu {
+                        (menu.update_hover(x, y), false)
+                    } else {
+                        (
+                            st.eraser_active
+                                || st.canvas_tool.as_stroke_tool().is_some()
+                                || matches!(
+                                    st.canvas_tool,
+                                    CanvasTool::Eraser
+                                        | CanvasTool::Fill
+                                        | CanvasTool::Darken
+                                        | CanvasTool::Brighten
+                                ),
+                            st.canvas_tool == CanvasTool::Area,
+                        )
+                    }
                 };
                 if is_area_tool {
                     canvas.refresh_cursor();
@@ -951,6 +968,9 @@ impl CanvasWidget {
             let state = state.clone();
             let canvas = self.clone();
             stylus.connect_proximity(move |gesture, x, y| {
+                    if let Some(ref mut menu) = st.radial_menu {
+                        menu.update_hover(x, y);
+                    }
                 let mut st = state.borrow_mut();
                 st.last_stylus_time = Some(Instant::now());
                 st.cursor_in_canvas = true;
@@ -974,12 +994,10 @@ impl CanvasWidget {
 
                 let button = gesture.current_button();
                 let mods = gesture.current_event_state();
-                let barrel_mask = mods
-                    .intersects(gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK);
+                let barrel_mask = mods.intersects(st.bindings.stylus_pan_button_mask());
 
-                // On button-press for barrel button 2 or 3, `GestureDrag` owns the 1:1 pan
-                // and `mods` does not yet include the button mask. Never start a stroke here!
-                if button != 1 || canvas.imp().drag_mode.get() == 1 {
+                // If GestureDrag currently owns a pan (1) or radial hold (6), never start a stroke.
+                if matches!(canvas.imp().drag_mode.get(), 1 | 6) {
                     st.active_stroke = None;
                     drop(st);
                     canvas.queue_draw();
@@ -1010,6 +1028,9 @@ impl CanvasWidget {
                         }
                         CanvasTool::Area => {
                             st.area_pointer_down(x, y, vw, vh);
+                if let Some(ref mut menu) = st.radial_menu {
+                    menu.update_hover(x, y);
+                }
                         }
                         CanvasTool::Select => {
                             let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
@@ -1025,6 +1046,23 @@ impl CanvasWidget {
                         }
                         CanvasTool::Pen
                         | CanvasTool::Brush
+                // Non-tip pen barrel buttons (2, 3, 8, ...) are owned by GestureDrag so
+                // user-configured pen bindings (Pan, Radial Menu, Tools) work identically
+                // whether hovering or touching. Deny in GestureStylus so GestureDrag always
+                // receives the event cleanly on Wayland and X11.
+                if button != 1 {
+                    gesture.set_state(gtk4::EventSequenceState::Denied);
+                    st.active_stroke = None;
+                    return;
+                }
+                if let Some(menu) = st.radial_menu.take() {
+                    let hit = menu.hit_test(x, y);
+                    st.apply_radial_hit(hit);
+                    drop(st);
+                    canvas.queue_draw();
+                    canvas.notify_ui();
+                    return;
+                }
                         | CanvasTool::Calligraphy
                         | CanvasTool::Darken
                         | CanvasTool::Brighten => {
@@ -1047,8 +1085,8 @@ impl CanvasWidget {
             let state = state.clone();
             let canvas = self.clone();
             stylus.connect_motion(move |gesture, x, y| {
-                // If GestureDrag owns a barrel-button pan, don't double-pan or draw here.
-                if canvas.imp().drag_mode.get() == 1 {
+                // If GestureDrag owns a barrel-button pan or radial-menu hold, don't double-pan or draw here.
+                if matches!(canvas.imp().drag_mode.get(), 1 | 6) {
                     let mut st = state.borrow_mut();
                     st.last_stylus_time = Some(Instant::now());
                     st.active_stroke = None;
@@ -1063,11 +1101,11 @@ impl CanvasWidget {
                 let vh = canvas.height() as f64;
                 let cam = st.camera();
 
-                // If barrel button became held right after touch-down, cancel any tiny stray dot
+                // If a pan barrel button became held right after touch-down, cancel any tiny stray dot
                 // and transition smoothly to panning.
                 let barrel_mask = gesture
                     .current_event_state()
-                    .intersects(gdk::ModifierType::BUTTON2_MASK | gdk::ModifierType::BUTTON3_MASK);
+                    .intersects(st.bindings.stylus_pan_button_mask());
                 if barrel_mask && !st.is_panning {
                     if st
                         .active_stroke
@@ -1206,8 +1244,8 @@ impl CanvasWidget {
                     canvas.queue_draw();
                     canvas.notify_ui();
                     return;
-                } else if canvas.imp().drag_mode.get() == 1 || st.is_panning {
-                    // Drag controller owns this barrel-button pan; never commit a stray dot.
+                } else if matches!(canvas.imp().drag_mode.get(), 1 | 6) || st.is_panning {
+                    // Drag controller owns this barrel-button pan or radial hold; never commit a stray dot.
                     st.active_stroke = None;
                 } else if was_selecting {
                     st.select_pointer_up();
@@ -1235,21 +1273,14 @@ impl CanvasWidget {
             drag.connect_drag_begin(move |gesture, start_x, start_y| {
                 canvas.grab_focus();
                 let button = gesture.current_button();
-                let source = gesture.current_event_device().map(|d| d.source());
+                let event = gesture.current_event();
+                let device = gesture.current_event_device();
+                let source = device.as_ref().map(|d| d.source());
 
                 // For stylus pen tip (button 1), GestureStylus owns high-frequency
-                // pressure & tilt input. On GTK4 Wayland, `current_event_device()`
-                // often reports the logical seat pointer (`Mouse`), so check
-                // `event.device_tool().is_some()` as well!
-                // For pen barrel buttons (button 2 / 3), fall through to pan!
-                let is_stylus_event = gesture
-                    .current_event()
-                    .and_then(|e| e.device_tool())
-                    .is_some()
-                    || matches!(
-                        source,
-                        Some(gdk::InputSource::Pen | gdk::InputSource::TabletPad)
-                    );
+                // pressure & tilt input. For pen barrel buttons (2, 3, 8, ...), fall
+                // through here so user-configured bindings work consistently.
+                let is_stylus_event = is_stylus_input(event.as_ref(), device.as_ref());
                 if is_stylus_event && button == 1 {
                     canvas.imp().drag_mode.set(0);
                     return;
@@ -1266,7 +1297,11 @@ impl CanvasWidget {
                 canvas.imp().drag_last.set((0.0, 0.0));
 
                 let tool = st.canvas_tool;
-                if button == 2 || button == 3 || (button == 1 && tool == CanvasTool::Hand) {
+                let is_pan_button = button >= 2
+                    && st
+                        .bindings
+                        .matches_action_button(BindableAction::PanCanvas, button, is_stylus_event);
+                if is_pan_button || (button == 1 && tool == CanvasTool::Hand) {
                     canvas.imp().drag_mode.set(1);
                     // Discard any accidental 1-point stroke started by a simultaneous pen press.
                     st.active_stroke = None;
@@ -1317,6 +1352,57 @@ impl CanvasWidget {
                     let vw = canvas.width() as f64;
                     let vh = canvas.height() as f64;
                     let wpt = st.camera().screen_to_world(start_x, start_y, vw, vh);
+                // 1. Check user-bound Radial Tool Menu trigger button.
+                if button >= 2
+                    && st
+                        .bindings
+                        .matches_action_button(BindableAction::RadialMenu, button, is_stylus_event)
+                {
+                    if st.close_radial_menu() {
+                        canvas.imp().drag_mode.set(0);
+                    } else {
+                        let vw = canvas.width() as f64;
+                        let vh = canvas.height() as f64;
+                        if st.open_radial_menu_at(start_x, start_y, vw, vh) {
+                            st.active_stroke = None;
+                            canvas.imp().drag_mode.set(6);
+                        } else {
+                            canvas.imp().drag_mode.set(0);
+                        }
+                    }
+                    drop(st);
+                    canvas.queue_draw();
+                    canvas.notify_ui();
+                    return;
+                }
+
+                // 2. If radial menu is already open, button 1 selects hovered tool; other buttons dismiss.
+                if let Some(menu) = st.radial_menu.take() {
+                    canvas.imp().drag_mode.set(0);
+                    if button == 1 {
+                        let hit = menu.hit_test(start_x, start_y);
+                        st.apply_radial_hit(hit);
+                    }
+                    drop(st);
+                    canvas.queue_draw();
+                    canvas.notify_ui();
+                    return;
+                }
+
+                // 3. Check user-bound non-hold actions (e.g. pen button bound to Eraser / Brush / etc.).
+                if button >= 2
+                    && let Some(action) = st.bindings.find_button_action(button, is_stylus_event)
+                {
+                    canvas.imp().drag_mode.set(0);
+                    let vw = canvas.width() as f64;
+                    let vh = canvas.height() as f64;
+                    st.execute_bindable_action(action, vw, vh);
+                    drop(st);
+                    canvas.queue_draw();
+                    canvas.notify_ui();
+                    return;
+                }
+
                     let time_ms = gesture.current_event_time() as u64;
                     st.begin_stroke(wpt, 0.65, 0.0, 0.0, time_ms);
                     drop(st);
@@ -1456,6 +1542,18 @@ impl CanvasWidget {
         let scroll = gtk4::EventControllerScroll::new(gtk4::EventControllerScrollFlags::VERTICAL);
         {
             let state = state.clone();
+                    6 => {
+                        if let Some((sx, sy)) = gesture.start_point() {
+                            let cx = sx + offset_x;
+                            let cy = sy + offset_y;
+                            if let Some(ref mut menu) = st.radial_menu
+                                && menu.update_hover(cx, cy)
+                            {
+                                drop(st);
+                                canvas.queue_draw();
+                            }
+                        }
+                    }
             let canvas = self.clone();
             scroll.connect_scroll(move |_, _dx, dy| {
                 let mut st = state.borrow_mut();
@@ -1498,6 +1596,19 @@ impl CanvasWidget {
                     .clamp(es_core::Camera::MIN_ZOOM, es_core::Camera::MAX_ZOOM);
                 let factor = target_zoom / st.ui.camera.zoom;
                 let (cx, cy) = gesture
+                    6 => {
+                        if let Some(ref mut menu) = st.radial_menu {
+                            menu.trigger_held = false;
+                            let hovered = menu.hovered;
+                            if hovered.tool().is_some() {
+                                st.radial_menu = None;
+                                st.apply_radial_hit(hovered);
+                            }
+                        }
+                        drop(st);
+                        canvas.queue_draw();
+                        canvas.notify_ui();
+                    }
                     .bounding_box_center()
                     .unwrap_or_else(|| (canvas.width() as f64 * 0.5, canvas.height() as f64 * 0.5));
                 let vw = canvas.width() as f64;
@@ -1511,6 +1622,9 @@ impl CanvasWidget {
                     canvas.notify_ui();
                 }
             });
+                if st.radial_menu.is_some() {
+                    return glib::Propagation::Stop;
+                }
         }
         self.add_controller(zoom_gesture);
 

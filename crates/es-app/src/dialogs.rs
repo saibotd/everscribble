@@ -6,8 +6,11 @@ use std::rc::Rc;
 
 use es_core::{Aabb, AreaId, BackgroundStyle, Color, Palette};
 use gtk4::prelude::*;
-use gtk4::{gdk, gio};
+use gtk4::{gdk, gio, glib};
 
+use crate::bindings::{
+    BindableAction, ButtonDevice, InputBinding, is_modifier_key, is_stylus_input,
+};
 use crate::canvas::CanvasWidget;
 use crate::state::AppState;
 
@@ -586,6 +589,368 @@ pub fn open_doc_settings_dialog(
     }
     close_row.append(&close_btn);
     vbox.append(&close_row);
+
+    win.set_child(Some(&vbox));
+    win.present();
+}
+
+// -----------------------------------------------------------------------------
+// Settings -> Input Bindings Dialog (Keyboard, Mouse & Pen Buttons)
+// -----------------------------------------------------------------------------
+
+pub fn open_input_bindings_dialog(
+    window: &gtk4::ApplicationWindow,
+    canvas: &CanvasWidget,
+    state: Rc<RefCell<AppState>>,
+) {
+    let win = gtk4::Window::builder()
+        .title("Input Bindings")
+        .transient_for(window)
+        .modal(true)
+        .default_width(660)
+        .default_height(540)
+        .build();
+
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    vbox.set_margin_top(14);
+    vbox.set_margin_bottom(14);
+    vbox.set_margin_start(16);
+    vbox.set_margin_end(16);
+
+    let hint = gtk4::Label::new(Some(
+        "Click a slot, then press any key, mouse button, or pen barrel button. Click × to unbind, or press Esc to cancel.",
+    ));
+    hint.set_halign(gtk4::Align::Start);
+    hint.set_wrap(true);
+    hint.add_css_class("es-popover-hint");
+    vbox.append(&hint);
+
+    let status_lbl = gtk4::Label::new(Some(""));
+    status_lbl.set_halign(gtk4::Align::Start);
+    status_lbl.add_css_class("es-dialog-heading");
+    status_lbl.set_visible(false);
+    vbox.append(&status_lbl);
+
+    // Header row
+    let header_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let h_act = gtk4::Label::new(Some("Action"));
+    h_act.set_halign(gtk4::Align::Start);
+    h_act.set_hexpand(true);
+    h_act.add_css_class("es-dialog-heading");
+    let h_pri = gtk4::Label::new(Some("Primary"));
+    h_pri.set_size_request(192, -1);
+    h_pri.add_css_class("es-dialog-heading");
+    let h_sec = gtk4::Label::new(Some("Secondary"));
+    h_sec.set_size_request(192, -1);
+    h_sec.add_css_class("es-dialog-heading");
+    header_row.append(&h_act);
+    header_row.append(&h_pri);
+    header_row.append(&h_sec);
+    vbox.append(&header_row);
+
+    let scrolled = gtk4::ScrolledWindow::new();
+    scrolled.set_vexpand(true);
+    scrolled.set_hexpand(true);
+    scrolled.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    list_box.set_margin_top(4);
+    list_box.set_margin_bottom(6);
+    list_box.set_margin_end(8);
+
+    struct SlotWidgets {
+        action: BindableAction,
+        slot: usize,
+        bind_btn: gtk4::Button,
+        clear_btn: gtk4::Button,
+    }
+
+    let recording: Rc<RefCell<Option<(BindableAction, usize)>>> = Rc::new(RefCell::new(None));
+    let slot_buttons: Rc<RefCell<Vec<SlotWidgets>>> = Rc::new(RefCell::new(Vec::new()));
+
+    let refresh_labels = {
+        let state = state.clone();
+        let recording = recording.clone();
+        let slot_buttons = slot_buttons.clone();
+        Rc::new(move || {
+            let st = state.borrow();
+            let rec = *recording.borrow();
+            for sw in slot_buttons.borrow().iter() {
+                let bound = st.bindings.get(sw.action)[sw.slot];
+                sw.clear_btn.set_sensitive(bound.is_some());
+                if rec == Some((sw.action, sw.slot)) {
+                    sw.bind_btn.set_label("Press input…");
+                    sw.bind_btn.add_css_class("suggested-action");
+                } else {
+                    sw.bind_btn.remove_css_class("suggested-action");
+                    let label = bound
+                        .map(|b| b.display_label())
+                        .unwrap_or_else(|| "—".to_string());
+                    sw.bind_btn.set_label(&label);
+                }
+            }
+        })
+    };
+
+    let mut current_category: Option<&'static str> = None;
+    for &action in BindableAction::ALL {
+        let cat = action.category();
+        if current_category != Some(cat) {
+            if current_category.is_some() {
+                let sep = gtk4::Separator::new(gtk4::Orientation::Horizontal);
+                sep.set_margin_top(4);
+                sep.set_margin_bottom(2);
+                list_box.append(&sep);
+            }
+            let cat_lbl = gtk4::Label::new(Some(cat));
+            cat_lbl.set_halign(gtk4::Align::Start);
+            cat_lbl.add_css_class("es-dialog-heading");
+            list_box.append(&cat_lbl);
+            current_category = Some(cat);
+        }
+
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let name_lbl = gtk4::Label::new(Some(action.label()));
+        name_lbl.set_halign(gtk4::Align::Start);
+        name_lbl.set_hexpand(true);
+        row.append(&name_lbl);
+
+        for slot in 0..2 {
+            let slot_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            slot_box.add_css_class("linked");
+
+            let btn = gtk4::Button::new();
+            btn.set_size_request(164, -1);
+            btn.add_css_class("es-compact-btn");
+            btn.set_tooltip_text(Some(
+                "Click to rebind (key, mouse, or pen button)",
+            ));
+
+            // Left-click: toggle recording for this (action, slot).
+            {
+                let recording = recording.clone();
+                let refresh_labels = refresh_labels.clone();
+                let status_lbl = status_lbl.clone();
+                btn.connect_clicked(move |_| {
+                    let mut rec = recording.borrow_mut();
+                    if *rec == Some((action, slot)) {
+                        *rec = None;
+                        status_lbl.set_visible(false);
+                    } else {
+                        *rec = Some((action, slot));
+                        let slot_name = if slot == 0 { "Primary" } else { "Secondary" };
+                        status_lbl.set_text(&format!(
+                            "Listening for {} ({slot_name}) — press a key, mouse button, or pen barrel button…",
+                            action.label()
+                        ));
+                        status_lbl.set_visible(true);
+                    }
+                    drop(rec);
+                    refresh_labels();
+                });
+            }
+
+            // Right-click (when not recording): clear this slot.
+            let right_click = gtk4::GestureClick::new();
+            right_click.set_button(3);
+            {
+                let state = state.clone();
+                let recording = recording.clone();
+                let refresh_labels = refresh_labels.clone();
+                let status_lbl = status_lbl.clone();
+                right_click.connect_pressed(move |_, _, _, _| {
+                    if recording.borrow().is_some() {
+                        return;
+                    }
+                    {
+                        let mut st = state.borrow_mut();
+                        st.bindings.set(action, slot, None);
+                        let _ = st.bindings.save();
+                    }
+                    status_lbl.set_text(&format!("Unbound {}", action.label()));
+                    status_lbl.set_visible(true);
+                    refresh_labels();
+                });
+            }
+            btn.add_controller(right_click);
+
+            // Explicit Unbind (×) button right beside the slot.
+            let clear_btn = gtk4::Button::with_label("×");
+            clear_btn.set_size_request(28, -1);
+            clear_btn.add_css_class("es-compact-btn");
+            clear_btn.set_tooltip_text(Some("Unbind"));
+            {
+                let state = state.clone();
+                let canvas = canvas.clone();
+                let recording = recording.clone();
+                let refresh_labels = refresh_labels.clone();
+                let status_lbl = status_lbl.clone();
+                clear_btn.connect_clicked(move |_| {
+                    if *recording.borrow() == Some((action, slot)) {
+                        *recording.borrow_mut() = None;
+                    }
+                    {
+                        let mut st = state.borrow_mut();
+                        st.bindings.set(action, slot, None);
+                        let _ = st.bindings.save();
+                    }
+                    status_lbl.set_text(&format!("Unbound {}", action.label()));
+                    status_lbl.set_visible(true);
+                    refresh_labels();
+                    canvas.notify_ui();
+                });
+            }
+
+            slot_box.append(&btn);
+            slot_box.append(&clear_btn);
+            slot_buttons.borrow_mut().push(SlotWidgets {
+                action,
+                slot,
+                bind_btn: btn,
+                clear_btn,
+            });
+            row.append(&slot_box);
+        }
+
+        list_box.append(&row);
+    }
+
+    refresh_labels();
+    scrolled.set_child(Some(&list_box));
+    vbox.append(&scrolled);
+
+    // Live raw event capture controller (Capture phase) for keys, mouse buttons, AND pen barrel buttons.
+    let capture_ctrl = gtk4::EventControllerLegacy::new();
+    capture_ctrl.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    {
+        let state = state.clone();
+        let canvas = canvas.clone();
+        let recording = recording.clone();
+        let refresh_labels = refresh_labels.clone();
+        let status_lbl = status_lbl.clone();
+        capture_ctrl.connect_event(move |_, event| {
+            let Some((action, slot)) = *recording.borrow() else {
+                return glib::Propagation::Proceed;
+            };
+
+            match event.event_type() {
+                gdk::EventType::KeyPress => {
+                    let Some(ke) = event.downcast_ref::<gdk::KeyEvent>() else {
+                        return glib::Propagation::Proceed;
+                    };
+                    let key = ke.keyval();
+                    if is_modifier_key(key) {
+                        return glib::Propagation::Stop;
+                    }
+                    if key == gdk::Key::Escape {
+                        *recording.borrow_mut() = None;
+                        status_lbl.set_visible(false);
+                        refresh_labels();
+                        return glib::Propagation::Stop;
+                    }
+                    if key == gdk::Key::BackSpace {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.bindings.set(action, slot, None);
+                            let _ = st.bindings.save();
+                        }
+                        *recording.borrow_mut() = None;
+                        status_lbl.set_text(&format!("Cleared {}", action.label()));
+                        status_lbl.set_visible(true);
+                        refresh_labels();
+                        return glib::Propagation::Stop;
+                    }
+                    let binding = InputBinding::key_with_mods(key, ke.modifier_state());
+                    {
+                        let mut st = state.borrow_mut();
+                        st.bindings.set(action, slot, Some(binding));
+                        let _ = st.bindings.save();
+                    }
+                    *recording.borrow_mut() = None;
+                    status_lbl.set_text(&format!(
+                        "Bound {} → {}",
+                        action.label(),
+                        binding.display_label()
+                    ));
+                    status_lbl.set_visible(true);
+                    refresh_labels();
+                    canvas.notify_ui();
+                    glib::Propagation::Stop
+                }
+                gdk::EventType::ButtonPress => {
+                    let Some(be) = event.downcast_ref::<gdk::ButtonEvent>() else {
+                        return glib::Propagation::Proceed;
+                    };
+                    let btn = be.button();
+                    if btn < 2 {
+                        // Allow normal left-click (e.g. clicking another slot or Close).
+                        return glib::Propagation::Proceed;
+                    }
+                    let is_stylus = is_stylus_input(Some(event), event.device().as_ref());
+                    let device = if is_stylus {
+                        ButtonDevice::Pen
+                    } else {
+                        ButtonDevice::Any
+                    };
+                    let binding = InputBinding::button(btn, device);
+                    {
+                        let mut st = state.borrow_mut();
+                        st.bindings.set(action, slot, Some(binding));
+                        let _ = st.bindings.save();
+                    }
+                    *recording.borrow_mut() = None;
+                    status_lbl.set_text(&format!(
+                        "Bound {} → {}",
+                        action.label(),
+                        binding.display_label()
+                    ));
+                    status_lbl.set_visible(true);
+                    refresh_labels();
+                    canvas.notify_ui();
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+    }
+    win.add_controller(capture_ctrl);
+
+    // Footer buttons: Reset Defaults + Close
+    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let reset_btn = gtk4::Button::with_label("Reset Defaults");
+    {
+        let state = state.clone();
+        let canvas = canvas.clone();
+        let recording = recording.clone();
+        let refresh_labels = refresh_labels.clone();
+        let status_lbl = status_lbl.clone();
+        reset_btn.connect_clicked(move |_| {
+            *recording.borrow_mut() = None;
+            {
+                let mut st = state.borrow_mut();
+                st.bindings.reset_defaults();
+                let _ = st.bindings.save();
+            }
+            status_lbl.set_text("Reset all input bindings to defaults");
+            status_lbl.set_visible(true);
+            refresh_labels();
+            canvas.notify_ui();
+        });
+    }
+
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+
+    let close_btn = gtk4::Button::with_label("Close");
+    {
+        let win_c = win.clone();
+        close_btn.connect_clicked(move |_| win_c.close());
+    }
+
+    footer.append(&reset_btn);
+    footer.append(&spacer);
+    footer.append(&close_btn);
+    vbox.append(&footer);
 
     win.set_child(Some(&vbox));
     win.present();
