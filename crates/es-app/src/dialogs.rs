@@ -957,6 +957,208 @@ pub fn open_input_bindings_dialog(
 }
 
 // -----------------------------------------------------------------------------
+// Edit Export Area Dialog
+// -----------------------------------------------------------------------------
+
+pub fn open_area_edit_dialog(
+    window: &gtk4::ApplicationWindow,
+    canvas: &CanvasWidget,
+    state: Rc<RefCell<AppState>>,
+    area_id: AreaId,
+) {
+    let Some(area) = state
+        .borrow()
+        .areas
+        .iter()
+        .find(|a| a.id == area_id)
+        .cloned()
+    else {
+        return;
+    };
+
+    let win = gtk4::Window::builder()
+        .title("Edit Export Area")
+        .transient_for(window)
+        .modal(true)
+        .resizable(false)
+        .default_width(380)
+        .build();
+
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+    vbox.set_margin_top(14);
+    vbox.set_margin_bottom(14);
+    vbox.set_margin_start(16);
+    vbox.set_margin_end(16);
+
+    // 1. Area Name
+    let name_lbl = gtk4::Label::new(Some("Name"));
+    name_lbl.set_halign(gtk4::Align::Start);
+    name_lbl.add_css_class("es-dialog-heading");
+    vbox.append(&name_lbl);
+
+    let name_entry = gtk4::Entry::new();
+    name_entry.set_text(&area.name);
+    name_entry.set_hexpand(true);
+    vbox.append(&name_entry);
+
+    // 2. Options (Include partial objects)
+    let partial_chk = gtk4::CheckButton::with_label("Include partial objects in export");
+    partial_chk.set_active(area.include_partial);
+    partial_chk.set_tooltip_text(Some(
+        "When unchecked, only objects completely inside this area are exported to SVG",
+    ));
+    {
+        let state = state.clone();
+        let canvas = canvas.clone();
+        partial_chk.connect_toggled(move |chk| {
+            state
+                .borrow_mut()
+                .set_area_include_partial(area_id, chk.is_active());
+            canvas.notify_ui();
+        });
+    }
+    vbox.append(&partial_chk);
+
+    vbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+
+    // 3. Export SVG section
+    let exp_title = gtk4::Label::new(Some("SVG Export"));
+    exp_title.set_halign(gtk4::Align::Start);
+    exp_title.add_css_class("es-dialog-heading");
+    vbox.append(&exp_title);
+
+    let path_text = area
+        .last_export_path
+        .as_deref()
+        .unwrap_or("Not exported yet");
+    let path_lbl = gtk4::Label::new(Some(path_text));
+    path_lbl.set_halign(gtk4::Align::Start);
+    path_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    path_lbl.set_tooltip_text(Some(path_text));
+    path_lbl.add_css_class("es-popover-hint");
+    vbox.append(&path_lbl);
+
+    let exp_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let has_saved_path = area.last_export_path.is_some();
+    let export_btn = gtk4::Button::with_label(if has_saved_path {
+        "Re-export SVG"
+    } else {
+        "Export SVG…"
+    });
+    {
+        let state = state.clone();
+        let window = window.clone();
+        let canvas = canvas.clone();
+        let win_c = win.clone();
+        export_btn.connect_clicked(move |_| {
+            let res = state.borrow_mut().quick_export_area(area_id);
+            match res {
+                Ok(true) => {
+                    canvas.notify_ui();
+                    win_c.close();
+                }
+                Ok(false) => {
+                    win_c.close();
+                    open_export_area_svg_dialog(&window, &canvas, state.clone(), area_id);
+                }
+                Err(err) => {
+                    state.borrow_mut().status_message = Some(format!("Export error: {err}"));
+                    canvas.notify_ui();
+                }
+            }
+        });
+    }
+    exp_row.append(&export_btn);
+
+    if has_saved_path {
+        let export_as_btn = gtk4::Button::with_label("Export As…");
+        let state = state.clone();
+        let window = window.clone();
+        let canvas = canvas.clone();
+        let win_c = win.clone();
+        export_as_btn.connect_clicked(move |_| {
+            win_c.close();
+            open_export_area_svg_dialog(&window, &canvas, state.clone(), area_id);
+        });
+        exp_row.append(&export_as_btn);
+    }
+    vbox.append(&exp_row);
+
+    vbox.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+
+    // Commit name helper
+    let commit_name = {
+        let state = state.clone();
+        let canvas = canvas.clone();
+        let name_entry = name_entry.clone();
+        Rc::new(move || {
+            let text = name_entry.text().to_string();
+            state.borrow_mut().rename_area(area_id, text);
+            canvas.queue_draw();
+            canvas.notify_ui();
+        })
+    };
+
+    {
+        let commit_name = commit_name.clone();
+        let win_c = win.clone();
+        name_entry.connect_activate(move |_| {
+            commit_name();
+            win_c.close();
+        });
+    }
+
+    // 4. Footer: Delete | spacer | Done
+    let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    let del_btn = gtk4::Button::with_label("Delete");
+    del_btn.add_css_class("destructive-action");
+    {
+        let state = state.clone();
+        let canvas = canvas.clone();
+        let win_c = win.clone();
+        del_btn.connect_clicked(move |_| {
+            state.borrow_mut().delete_area(area_id);
+            canvas.queue_draw();
+            canvas.notify_ui();
+            win_c.close();
+        });
+    }
+
+    let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+
+    let done_btn = gtk4::Button::with_label("Done");
+    done_btn.add_css_class("suggested-action");
+    {
+        let commit_name = commit_name.clone();
+        let win_c = win.clone();
+        done_btn.connect_clicked(move |_| {
+            commit_name();
+            win_c.close();
+        });
+    }
+
+    footer.append(&del_btn);
+    footer.append(&spacer);
+    footer.append(&done_btn);
+    vbox.append(&footer);
+
+    // Return keyboard focus to the canvas when closed.
+    {
+        let canvas = canvas.clone();
+        win.connect_close_request(move |_| {
+            canvas.grab_focus();
+            glib::Propagation::Proceed
+        });
+    }
+
+    win.set_child(Some(&vbox));
+    win.present();
+    name_entry.grab_focus();
+    name_entry.select_region(0, -1);
+}
+
+// -----------------------------------------------------------------------------
 // Dedicated Color Palette Editor Dialog (Per-Document 6-Color Scheme)
 // -----------------------------------------------------------------------------
 

@@ -8,7 +8,7 @@ use es_core::{CanvasTool, SidebarTab};
 use gtk4::prelude::*;
 
 use crate::canvas::CanvasWidget;
-use crate::dialogs::open_export_area_svg_dialog;
+use crate::dialogs::{open_area_edit_dialog, open_export_area_svg_dialog};
 use crate::icons::themed_image;
 use crate::state::AppState;
 
@@ -412,162 +412,88 @@ impl RightSidebar {
         }
 
         for area in &state.areas {
-            let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-            card.add_css_class("es-area-card");
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
+            row.add_css_class("es-area-card");
 
             let area_id = area.id;
             let has_saved_path = area.last_export_path.is_some();
 
-            // Row 1: editable name + themed Focus / Visibility / Delete buttons
-            let top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-            let entry = gtk4::Entry::new();
-            entry.set_text(&area.name);
-            entry.set_hexpand(true);
-            entry.set_width_chars(6);
-            entry.set_max_width_chars(14);
-            {
-                let state_rc = self.state.clone();
-                let canvas = self.canvas.clone();
-                entry.connect_activate(move |e| {
-                    state_rc
-                        .borrow_mut()
-                        .rename_area(area_id, e.text().to_string());
-                    canvas.queue_draw();
-                });
-            }
-            {
-                let state_rc = self.state.clone();
-                let canvas = self.canvas.clone();
-                let focus_ctrl = gtk4::EventControllerFocus::new();
-                let entry_c = entry.clone();
-                focus_ctrl.connect_leave(move |_| {
-                    state_rc
-                        .borrow_mut()
-                        .rename_area(area_id, entry_c.text().to_string());
-                    canvas.queue_draw();
-                });
-                entry.add_controller(focus_ctrl);
-            }
+            // Minimal clickable area title -> focuses (centers & zooms) this area.
+            let name_btn = gtk4::Button::new();
+            name_btn.add_css_class("flat");
+            name_btn.add_css_class("es-compact-btn");
+            name_btn.set_hexpand(true);
+            name_btn.set_focus_on_click(false);
 
-            let focus_btn = gtk4::Button::new();
-            focus_btn.set_child(Some(&themed_image(
-                &["zoom-fit-best-symbolic", "zoom-fit-best"],
-                14,
-            )));
-            focus_btn.add_css_class("es-compact-btn");
-            focus_btn.set_tooltip_text(Some("Center & zoom to this area"));
-            {
-                let state_rc = self.state.clone();
-                let canvas = self.canvas.clone();
-                focus_btn.connect_clicked(move |_| {
-                    let vw = canvas.width() as f64;
-                    let vh = canvas.height() as f64;
-                    state_rc.borrow_mut().focus_area(area_id, vw, vh);
-                    canvas.queue_draw();
-                    canvas.notify_ui();
-                });
-            }
+            let name_lbl = gtk4::Label::new(Some(&area.name));
+            name_lbl.set_halign(gtk4::Align::Start);
+            name_lbl.set_hexpand(true);
+            name_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            name_btn.set_child(Some(&name_lbl));
 
-            let vis_btn = gtk4::Button::new();
-            vis_btn.set_child(Some(&themed_image(
-                if area.visible {
-                    &["view-reveal-symbolic", "view-visible"]
-                } else {
-                    &["view-conceal-symbolic", "view-hidden"]
-                },
-                14,
-            )));
-            vis_btn.add_css_class("es-compact-btn");
-            vis_btn.set_tooltip_text(Some("Show / hide this individual area"));
-            {
-                let state_rc = self.state.clone();
-                let canvas = self.canvas.clone();
-                vis_btn.connect_clicked(move |_| {
-                    state_rc.borrow_mut().toggle_area_visible(area_id);
-                    canvas.queue_draw();
-                    canvas.notify_ui();
-                });
-            }
-
-            let del_btn = gtk4::Button::new();
-            del_btn.set_child(Some(&themed_image(
-                &["edit-delete-symbolic", "user-trash-symbolic", "edit-delete"],
-                14,
-            )));
-            del_btn.add_css_class("es-compact-btn");
-            del_btn.set_tooltip_text(Some("Delete area"));
-            {
-                let state_rc = self.state.clone();
-                let canvas = self.canvas.clone();
-                del_btn.connect_clicked(move |_| {
-                    state_rc.borrow_mut().delete_area(area_id);
-                    canvas.queue_draw();
-                    canvas.notify_ui();
-                });
-            }
-
-            top_row.append(&entry);
-            top_row.append(&focus_btn);
-            top_row.append(&vis_btn);
-            top_row.append(&del_btn);
-            card.append(&top_row);
-
-            // Row 2: Per-area Include partial objects checkbox
-            let partial_chk = gtk4::CheckButton::with_label("Include partial objects");
-            partial_chk.add_css_class("es-compact-check");
-            partial_chk.set_active(area.include_partial);
-            partial_chk.set_tooltip_text(Some(
-                "When unchecked, only objects completely inside this area are exported to SVG",
-            ));
-            {
-                let state_rc = self.state.clone();
-                let canvas = self.canvas.clone();
-                partial_chk.connect_toggled(move |chk| {
-                    state_rc
-                        .borrow_mut()
-                        .set_area_include_partial(area_id, chk.is_active());
-                    canvas.notify_ui();
-                });
-            }
-            card.append(&partial_chk);
-
-            // Row 3: Remembered SVG path + Quick Export + Export As
-            let bottom_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-
-            let path_label = if let Some(ref p) = area.last_export_path {
-                let short = Path::new(p)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(p);
-                let lbl = gtk4::Label::new(Some(&format!("→ {short}")));
-                lbl.set_tooltip_text(Some(p));
-                lbl
-            } else {
-                gtk4::Label::new(Some("Not exported yet"))
+            let tip = match area.last_export_path.as_deref() {
+                Some(p) => {
+                    let short = Path::new(p)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or(p);
+                    format!("Click to focus area · Linked to {short}")
+                }
+                None => "Click to focus area".to_string(),
             };
-            path_label.set_halign(gtk4::Align::Start);
-            path_label.set_hexpand(true);
-            path_label.set_width_chars(6);
-            path_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
-            path_label.add_css_class("es-popover-hint");
+            name_btn.set_tooltip_text(Some(&tip));
+            {
+                let state_rc = self.state.clone();
+                let canvas = self.canvas.clone();
+                name_btn.connect_clicked(move |_| {
+                    let target = state_rc.borrow_mut().area_focus_target(area_id);
+                    if let Some((tx, ty)) = target {
+                        canvas.animate_pan_to(tx, ty);
+                    }
+                    canvas.notify_ui();
+                    canvas.grab_focus();
+                });
+            }
+
+            let settings_btn = gtk4::Button::new();
+            settings_btn.set_child(Some(&themed_image(
+                &[
+                    "emblem-system-symbolic",
+                    "preferences-system-symbolic",
+                    "preferences-other-symbolic",
+                    "document-edit-symbolic",
+                ],
+                14,
+            )));
+            settings_btn.add_css_class("flat");
+            settings_btn.add_css_class("es-compact-btn");
+            settings_btn.set_focus_on_click(false);
+            settings_btn.set_tooltip_text(Some("Edit area settings"));
+            {
+                let state_rc = self.state.clone();
+                let window = self.window.clone();
+                let canvas = self.canvas.clone();
+                settings_btn.connect_clicked(move |_| {
+                    open_area_edit_dialog(&window, &canvas, state_rc.clone(), area_id);
+                });
+            }
 
             let export_btn = gtk4::Button::new();
-            let exp_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 4);
-            exp_box.append(&themed_image(
-                &["document-save-symbolic", "document-send-symbolic", "document-export"],
-                13,
-            ));
-            exp_box.append(&gtk4::Label::new(Some(if has_saved_path {
-                "Export"
-            } else {
-                "SVG…"
-            })));
-            export_btn.set_child(Some(&exp_box));
+            export_btn.set_child(Some(&themed_image(
+                &[
+                    "document-save-symbolic",
+                    "document-send-symbolic",
+                    "document-export",
+                ],
+                14,
+            )));
+            export_btn.add_css_class("flat");
             export_btn.add_css_class("es-compact-btn");
+            export_btn.set_focus_on_click(false);
             export_btn.set_tooltip_text(Some(if has_saved_path {
                 "Re-export directly to remembered SVG file"
             } else {
-                "Choose an SVG path and export this area"
+                "Export area to SVG…"
             }));
             {
                 let state_rc = self.state.clone();
@@ -589,27 +515,14 @@ impl RightSidebar {
                             canvas.notify_ui();
                         }
                     }
+                    canvas.grab_focus();
                 });
             }
 
-            bottom_row.append(&path_label);
-            bottom_row.append(&export_btn);
-
-            if has_saved_path {
-                let export_as_btn = gtk4::Button::with_label("…");
-                export_as_btn.add_css_class("es-compact-btn");
-                export_as_btn.set_tooltip_text(Some("Export this area to a different SVG file"));
-                let state_rc = self.state.clone();
-                let window = self.window.clone();
-                let canvas = self.canvas.clone();
-                export_as_btn.connect_clicked(move |_| {
-                    open_export_area_svg_dialog(&window, &canvas, state_rc.clone(), area_id);
-                });
-                bottom_row.append(&export_as_btn);
-            }
-
-            card.append(&bottom_row);
-            self.areas_list_box.append(&card);
+            row.append(&name_btn);
+            row.append(&settings_btn);
+            row.append(&export_btn);
+            self.areas_list_box.append(&row);
         }
     }
 

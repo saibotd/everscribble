@@ -1837,21 +1837,15 @@ impl AppState {
         }
     }
 
-    pub fn focus_area(&mut self, id: AreaId, viewport_w: f64, viewport_h: f64) {
-        let Some(area) = self.areas.iter().find(|a| a.id == id).cloned() else {
-            return;
-        };
+    /// Selects `id` and returns its world-space center for animated panning
+    /// (preserving the current zoom level).
+    pub fn area_focus_target(&mut self, id: AreaId) -> Option<(f64, f64)> {
+        let area = self.areas.iter().find(|a| a.id == id)?;
         self.selected_area = Some(id);
-        let cx = (area.bounds.min_x + area.bounds.max_x) * 0.5;
-        let cy = (area.bounds.min_y + area.bounds.max_y) * 0.5;
-        let zoom_x = (viewport_w * 0.82) / area.bounds.width().max(1.0);
-        let zoom_y = (viewport_h * 0.82) / area.bounds.height().max(1.0);
-        self.ui.camera.center_x = cx;
-        self.ui.camera.center_y = cy;
-        self.ui.camera.zoom = zoom_x
-            .min(zoom_y)
-            .clamp(Camera::MIN_ZOOM, Camera::MAX_ZOOM);
-        self.save_ui_state();
+        Some((
+            (area.bounds.min_x + area.bounds.max_x) * 0.5,
+            (area.bounds.min_y + area.bounds.max_y) * 0.5,
+        ))
     }
 
     pub fn export_area_svg_to_path(&mut self, id: AreaId, path: &Path) -> Result<(), String> {
