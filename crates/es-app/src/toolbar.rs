@@ -11,30 +11,27 @@ use crate::canvas::CanvasWidget;
 use crate::dialogs::open_palette_editor_dialog;
 use crate::icons::{
     ICON_AREA_SVG, ICON_BRIGHTEN_SVG, ICON_BRUSH_SVG, ICON_DARKEN_SVG, ICON_ERASER_SVG,
-    ICON_FILL_SVG, ICON_PEN_SVG, ICON_QUILL_SVG, ICON_SELECT_SVG, themed_image, tool_image,
+    ICON_FILL_SVG, ICON_PEN_SVG, ICON_QUILL_SVG, ICON_SELECT_SVG, themed_image, tool_texture,
 };
 use crate::state::AppState;
 
-/// Minimal floating bottom pill toolbar with bundled symbolic tool icons,
-/// system-themed action icons, brush size slider, and 6-color palette.
+/// Minimal floating bottom pill toolbar showing the active tool label,
+/// a wide brush-size slider with live readout + S/M/L presets, 6-color palette,
+/// and right sidebar toggle.
 pub struct ToolbarHandles {
     pub root: gtk4::Box,
-    pen_btn: gtk4::ToggleButton,
-    brush_btn: gtk4::ToggleButton,
-    quill_btn: gtk4::ToggleButton,
-    fill_btn: gtk4::ToggleButton,
-    darken_btn: gtk4::ToggleButton,
-    brighten_btn: gtk4::ToggleButton,
-    eraser_btn: gtk4::ToggleButton,
-    select_btn: gtk4::ToggleButton,
-    area_btn: gtk4::ToggleButton,
+    tool_icon: gtk4::Image,
+    tool_label: gtk4::Label,
+    tool_fg: gdk::RGBA,
+    width_scale: gtk4::Scale,
+    width_value_label: gtk4::Label,
     sidebar_btn: gtk4::ToggleButton,
     swatches: Vec<gtk4::Button>,
     swatch_providers: Vec<gtk4::CssProvider>,
     last_swatch_colors: RefCell<[Option<Color>; 6]>,
     last_active_slot: RefCell<Option<usize>>,
     last_tool: RefCell<Option<CanvasTool>>,
-    width_scale: gtk4::Scale,
+    last_width_text: RefCell<String>,
     syncing: Rc<RefCell<bool>>,
 }
 
@@ -44,7 +41,7 @@ impl ToolbarHandles {
         canvas: &CanvasWidget,
         state: Rc<RefCell<AppState>>,
     ) -> Rc<Self> {
-        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
+        let root = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         root.add_css_class("es-toolbar");
         root.set_halign(gtk4::Align::Center);
         root.set_valign(gtk4::Align::End);
@@ -55,65 +52,40 @@ impl ToolbarHandles {
         let syncing = Rc::new(RefCell::new(false));
         let fg = window.color();
 
-        // 1. Drawing & canvas tools (crisp bundled symbolic SVGs tinted to theme fg)
-        let pen_btn = make_tool_button(ICON_PEN_SVG, "Pen (P)", None, fg);
-        let brush_btn = make_tool_button(ICON_BRUSH_SVG, "Brush (B)", Some(&pen_btn), fg);
-        let quill_btn =
-            make_tool_button(ICON_QUILL_SVG, "Calligraphy Quill (C)", Some(&pen_btn), fg);
-        let fill_btn = make_tool_button(
-            ICON_FILL_SVG,
-            "Fill enclosed region or recolor stroke/fill (F)",
-            Some(&pen_btn),
-            fg,
-        );
-        let darken_btn = make_tool_button(
-            ICON_DARKEN_SVG,
-            "Darken brush: shade filled areas (D)",
-            Some(&pen_btn),
-            fg,
-        );
-        let brighten_btn = make_tool_button(
-            ICON_BRIGHTEN_SVG,
-            "Brighten brush: highlight filled areas (L)",
-            Some(&pen_btn),
-            fg,
-        );
-        let eraser_btn = make_tool_button(
-            ICON_ERASER_SVG,
-            "Eraser: drag to erase parts of strokes and fills (E)",
-            Some(&pen_btn),
-            fg,
-        );
-        let select_btn = make_tool_button(
-            ICON_SELECT_SVG,
-            "Select objects: move, resize, rotate, Delete (S)",
-            Some(&pen_btn),
-            fg,
-        );
-        let area_btn = make_tool_button(
-            ICON_AREA_SVG,
-            "Area tool: drag empty space to create, drag corners/edges to resize, drag label to move (A)",
-            Some(&pen_btn),
-            fg,
-        );
+        // 1. Current tool indicator (icon + name; switch tools via radial menu or shortcuts)
+        let tool_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        tool_box.set_valign(gtk4::Align::Center);
+        tool_box.set_margin_start(6);
+        tool_box.set_margin_end(2);
+        tool_box.set_tooltip_text(Some("Active tool (press Space or pen button for radial menu)"));
 
-        root.append(&pen_btn);
-        root.append(&brush_btn);
-        root.append(&quill_btn);
-        root.append(&fill_btn);
-        root.append(&darken_btn);
-        root.append(&brighten_btn);
-        root.append(&eraser_btn);
-        root.append(&select_btn);
-        root.append(&area_btn);
+        let tool_icon = gtk4::Image::new();
+        tool_icon.set_pixel_size(16);
+        let tool_label = gtk4::Label::new(Some("Pen"));
+        tool_label.add_css_class("es-dialog-heading");
+        tool_label.set_xalign(0.0);
+        tool_label.set_width_chars(8);
 
-        // 2. Brush width slider + compact S / M / L size presets
+        tool_box.append(&tool_icon);
+        tool_box.append(&tool_label);
+        root.append(&tool_box);
+
+        root.append(&gtk4::Separator::new(gtk4::Orientation::Vertical));
+
+        // 2. Wide brush size slider + numeric readout + S / M / L presets
         let width_scale = gtk4::Scale::with_range(gtk4::Orientation::Horizontal, 1.0, 48.0, 0.5);
         width_scale.set_draw_value(false);
-        width_scale.set_size_request(52, -1);
+        width_scale.set_size_request(132, -1);
         width_scale.set_valign(gtk4::Align::Center);
         width_scale.set_tooltip_text(Some("Brush size ([ / ])"));
         root.append(&width_scale);
+
+        let width_value_label = gtk4::Label::new(Some("4.0px"));
+        width_value_label.set_valign(gtk4::Align::Center);
+        width_value_label.set_xalign(1.0);
+        width_value_label.set_width_chars(5);
+        width_value_label.add_css_class("es-popover-hint");
+        root.append(&width_value_label);
 
         let presets_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
         presets_box.set_valign(gtk4::Align::Center);
@@ -127,6 +99,7 @@ impl ToolbarHandles {
         {
             let pbtn = gtk4::Button::with_label(lbl);
             pbtn.add_css_class("es-size-preset");
+            pbtn.set_focus_on_click(false);
             pbtn.set_tooltip_text(Some(tip));
             let state_c = state.clone();
             let canvas_c = canvas.clone();
@@ -150,6 +123,7 @@ impl ToolbarHandles {
         for slot in 0..6 {
             let btn = gtk4::Button::new();
             btn.add_css_class("es-swatch");
+            btn.set_focus_on_click(false);
             btn.set_valign(gtk4::Align::Center);
             btn.set_halign(gtk4::Align::Center);
             btn.set_size_request(22, 22);
@@ -172,6 +146,7 @@ impl ToolbarHandles {
             &["document-edit-symbolic", "document-edit", "preferences-color"],
             15,
         )));
+        palette_edit_btn.set_focus_on_click(false);
         palette_edit_btn.set_tooltip_text(Some("Open Color Palette Editor"));
         palette_edit_btn.add_css_class("es-pill-btn");
         palette_edit_btn.add_css_class("es-icon-btn");
@@ -190,6 +165,7 @@ impl ToolbarHandles {
             ],
             16,
         )));
+        sidebar_btn.set_focus_on_click(false);
         sidebar_btn.set_tooltip_text(Some("Toggle Areas / Timeline sidebar (V / T)"));
         sidebar_btn.add_css_class("es-pill-btn");
         sidebar_btn.add_css_class("es-icon-btn");
@@ -198,49 +174,20 @@ impl ToolbarHandles {
 
         let handles = Rc::new(Self {
             root,
-            pen_btn,
-            brush_btn,
-            quill_btn,
-            fill_btn,
-            darken_btn,
-            brighten_btn,
-            eraser_btn,
-            select_btn,
-            area_btn,
+            tool_icon,
+            tool_label,
+            tool_fg: fg,
+            width_scale,
+            width_value_label,
             sidebar_btn,
             swatches,
             swatch_providers,
             last_swatch_colors: RefCell::new([None; 6]),
             last_active_slot: RefCell::new(None),
             last_tool: RefCell::new(None),
-            width_scale,
+            last_width_text: RefCell::new(String::new()),
             syncing,
         });
-
-        // Wire tool buttons
-        for (btn, tool) in [
-            (&handles.pen_btn, CanvasTool::Pen),
-            (&handles.brush_btn, CanvasTool::Brush),
-            (&handles.quill_btn, CanvasTool::Calligraphy),
-            (&handles.fill_btn, CanvasTool::Fill),
-            (&handles.darken_btn, CanvasTool::Darken),
-            (&handles.brighten_btn, CanvasTool::Brighten),
-            (&handles.eraser_btn, CanvasTool::Eraser),
-            (&handles.select_btn, CanvasTool::Select),
-            (&handles.area_btn, CanvasTool::Area),
-        ] {
-            let state = state.clone();
-            let handles_c = handles.clone();
-            let canvas = canvas.clone();
-            btn.connect_toggled(move |b| {
-                if *handles_c.syncing.borrow() || !b.is_active() {
-                    return;
-                }
-                state.borrow_mut().set_canvas_tool(tool);
-                canvas.queue_draw();
-                canvas.notify_ui();
-            });
-        }
 
         // Wire brush width slider
         {
@@ -348,18 +295,17 @@ impl ToolbarHandles {
         let tool_changed = *self.last_tool.borrow() != Some(state.canvas_tool);
         if tool_changed {
             *self.last_tool.borrow_mut() = Some(state.canvas_tool);
-            match state.canvas_tool {
-                CanvasTool::Pen => self.pen_btn.set_active(true),
-                CanvasTool::Brush => self.brush_btn.set_active(true),
-                CanvasTool::Calligraphy => self.quill_btn.set_active(true),
-                CanvasTool::Fill => self.fill_btn.set_active(true),
-                CanvasTool::Darken => self.darken_btn.set_active(true),
-                CanvasTool::Brighten => self.brighten_btn.set_active(true),
-                CanvasTool::Eraser => self.eraser_btn.set_active(true),
-                CanvasTool::Select => self.select_btn.set_active(true),
-                CanvasTool::Area => self.area_btn.set_active(true),
-                CanvasTool::Hand => {}
+            let (name, svg) = tool_meta(state.canvas_tool);
+            self.tool_label.set_text(name);
+            if let Some(svg) = svg
+                && let Some(tex) = tool_texture(svg, 16, self.tool_fg)
+            {
+                self.tool_icon.set_paintable(Some(&tex));
+                self.tool_icon.set_visible(true);
+            } else {
+                self.tool_icon.set_visible(false);
             }
+
             let (min_w, max_w) = state.active_width_range();
             self.width_scale.set_range(min_w, max_w);
             self.width_scale.set_tooltip_text(Some(match state.canvas_tool {
@@ -374,6 +320,11 @@ impl ToolbarHandles {
         let target_w = state.active_width();
         if (self.width_scale.value() - target_w).abs() > 1e-3 {
             self.width_scale.set_value(target_w);
+        }
+        let width_text = format_width_label(target_w);
+        if *self.last_width_text.borrow() != width_text {
+            self.width_value_label.set_text(&width_text);
+            *self.last_width_text.borrow_mut() = width_text;
         }
 
         let mut last_colors = self.last_swatch_colors.borrow_mut();
@@ -410,19 +361,25 @@ impl ToolbarHandles {
     }
 }
 
-fn make_tool_button(
-    svg: &str,
-    tooltip: &str,
-    group: Option<&gtk4::ToggleButton>,
-    fg: gdk::RGBA,
-) -> gtk4::ToggleButton {
-    let btn = gtk4::ToggleButton::new();
-    btn.set_child(Some(&tool_image(svg, 17, fg)));
-    btn.set_tooltip_text(Some(tooltip));
-    btn.add_css_class("es-pill-btn");
-    btn.add_css_class("es-icon-btn");
-    if let Some(g) = group {
-        btn.set_group(Some(g));
+fn tool_meta(tool: CanvasTool) -> (&'static str, Option<&'static str>) {
+    match tool {
+        CanvasTool::Pen => ("Pen", Some(ICON_PEN_SVG)),
+        CanvasTool::Brush => ("Brush", Some(ICON_BRUSH_SVG)),
+        CanvasTool::Calligraphy => ("Quill", Some(ICON_QUILL_SVG)),
+        CanvasTool::Fill => ("Fill", Some(ICON_FILL_SVG)),
+        CanvasTool::Darken => ("Darken", Some(ICON_DARKEN_SVG)),
+        CanvasTool::Brighten => ("Brighten", Some(ICON_BRIGHTEN_SVG)),
+        CanvasTool::Eraser => ("Eraser", Some(ICON_ERASER_SVG)),
+        CanvasTool::Select => ("Select", Some(ICON_SELECT_SVG)),
+        CanvasTool::Area => ("Area", Some(ICON_AREA_SVG)),
+        CanvasTool::Hand => ("Hand", None),
     }
-    btn
+}
+
+fn format_width_label(w: f64) -> String {
+    if w >= 10.0 {
+        format!("{w:.0}px")
+    } else {
+        format!("{w:.1}px")
+    }
 }
