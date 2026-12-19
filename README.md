@@ -23,7 +23,9 @@ A minimalist Linux desktop application in **Rust + GTK4** for drawing 2D vector 
 ## Features
 
 - **Infinite 64-bit Canvas:** Smooth pan & zoom with `rstar` spatial culling and zoomed-out LOD chunk caching.
-- **Graphics Tablet First (Wayland & X11):** High-frequency `GestureStylus` motion backlog, pressure sensitivity, tilt modulation, stylus eraser tip, barrel-button panning, and touchscreen-only palm rejection — while always letting mice and trackpads draw seamlessly.
+- **Graphics Tablet First (Wayland & X11):** High-frequency `GestureStylus` motion backlog, pressure sensitivity, tilt modulation, stylus eraser tip, configurable barrel-button bindings, and touchscreen-only palm rejection — while always letting mice and trackpads draw seamlessly.
+- **Cursor Radial Tool Menu (`Space` / Pen Button):** Hold-and-flick or tap-to-toggle a compact tool wheel right around the cursor, paired with a minimal floating bottom bar showing the active tool, wide brush-size slider with live `px` readout, `S`/`M`/`L` presets, and 6-color palette.
+- **Customizable Input Bindings (`Settings → Input Bindings…`):** Rebind keyboard shortcuts, mouse buttons, and pen barrel buttons with live input capture (two slots per action plus one-click unbind).
 - **Expressive Vector Tools:**
   - **Pen (`P`):** Crisp, responsive pressure- and tilt-modulated ink pen.
   - **Brush (`B`):** Wide dynamic pressure bloom, velocity thinning, and tilt-modulated elliptical tip.
@@ -34,8 +36,8 @@ A minimalist Linux desktop application in **Rust + GTK4** for drawing 2D vector 
 - **Object Selector (`S`):** Click or marquee-select strokes, fills, and imported assets (`Shift` for multi-select), move, resize, rotate, and delete with full undo/redo.
 - **Multi-file `.escr` SQLite Documents:** Every `.escr` file is a self-contained SQLite database (WAL mode, toggleable **Autosave**, per-document flat background & configurable grid, per-document editable 6-color palette, and persistent undo/redo history).
 - **Tabbed Right Sidebar (`Areas` | `Timeline`):**
-  - **Export Areas (`V`):** Define named rectangular export regions (visible only when the sidebar is open on the `Areas` tab), remember each area's last exported `.svg` path for 1-click re-export, and toggle per-area inclusion of partial objects.
-  - **Timeline Explorer (`T`):** Browse, scrub, and jump directly to any historical edit stored in the `.escr` database.
+  - **Export Areas (`V`):** Minimal focus-safe area list — click an area title to smoothly pan to it (preserving zoom), click the settings icon to rename/configure/delete in a dialog, or click Export for 1-click SVG re-export to its remembered path.
+  - **Timeline Explorer (`T`):** Browse, scrub, and jump directly to any historical edit stored in the `.escr` database, backed by staggered history compaction (1:1 resolution for recent steps, coarser 10-step and 50-step checkpoints for older history) with automatic garbage collection of unreachable deleted elements and assets.
 - **Clean SVG & Image I/O:** Export strictly transparent SVGs (no background, grid, or area frames); import PNG, JPEG, WebP, and SVG via file dialog, drag-and-drop, or clipboard paste (`Ctrl+V`).
 - **Native Light & Dark Theme Support:** Adapts automatically to Breeze / Adwaita light & dark themes with symbolic icons and live-tinted tool SVGs.
 
@@ -76,8 +78,9 @@ Build and install the release binary, icon, `.desktop` entry, `.escr` MIME type,
 
 | Action | Shortcut / Input |
 | :--- | :--- |
+| **Radial Tool Menu** | `Space` · Pen 2nd barrel button (hold-and-flick or tap-to-toggle; rebindable) |
 | **Tools** | `P` Pen · `B` Brush · `C` Quill · `F` Fill · `D` Darken · `L` Brighten · `E` Eraser · `S` Select · `A` Area |
-| **Pan** | Pen barrel buttons · Middle / Right mouse drag (`H` for Hand pan mode) |
+| **Pan** | Middle mouse / Pen 1st barrel button · Right mouse drag (`H` for Hand pan mode; rebindable) |
 | **Zoom** | Scroll wheel · Touchpad pinch · `+` / `-` / `0` (reset 100%) |
 | **Brush / Eraser / Fill Size** | `[` / `]` · Slider · `S` / `M` / `L` presets (controls gap closing on Fill) |
 | **Color Palette** | `1`–`6` select swatch · Right-click swatch to edit · Pencil icon for Palette Editor |
@@ -85,7 +88,7 @@ Build and install the release binary, icon, `.desktop` entry, `.escr` MIME type,
 | **Selection** | Drag body to move · Drag corners to resize (`Shift` free) · Drag top handle to rotate (`Shift` 15° snap) · `Delete`/`Backspace` to delete |
 | **History** | `Ctrl+Z` Undo · `Ctrl+Shift+Z` / `Ctrl+Y` Redo · `T` Timeline Explorer |
 | **Files & I/O** | `Ctrl+N` New · `Ctrl+O` Open · `Ctrl+S` Save · `Ctrl+Shift+S` Save As · `Ctrl+I` Import · `Ctrl+V` Paste Image · `Ctrl+E` Export SVG |
-| **View & Settings** | `V` Export Areas sidebar · `G` Toggle Grid · `Ctrl+,` Document Settings · `Tab` Hide/Show Toolbar · `F11` Fullscreen (`Esc` exit) · `F3` Debug HUD |
+| **View & Settings** | `V` Export Areas sidebar · `G` Toggle Grid · `Ctrl+Shift+,` Input Bindings · `Ctrl+,` Document Settings · `Tab` Hide/Show Toolbar · `F11` Fullscreen (`Esc` exit) · `F3` Debug HUD |
 
 ## License
 
