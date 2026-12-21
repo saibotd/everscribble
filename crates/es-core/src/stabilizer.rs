@@ -78,9 +78,15 @@ impl StrokeStabilizer {
         Self {
             fx: OneEuro1D::new(min_cutoff, beta, 1.0),
             fy: OneEuro1D::new(min_cutoff, beta, 1.0),
-            fp: OneEuro1D::new(14.0, 0.12, 1.0),
+            // Keep pressure responsive so firm presses aren't dragged down by a
+            // sluggish ramp while still smoothing tiny sensor jitter.
+            fp: OneEuro1D::new(35.0, 2.5, 4.0),
             last_time_ms: None,
         }
+    }
+
+    pub fn has_pressure_seed(&self) -> bool {
+        self.fp.prev_x.is_some()
     }
 
     pub fn reset(&mut self) {
@@ -99,7 +105,15 @@ impl StrokeStabilizer {
 
         let sx = self.fx.filter(x, dt);
         let sy = self.fy.filter(y, dt);
-        let sp = self.fp.filter(pressure.clamp(0.0, 1.0), dt).clamp(0.0, 1.0);
+        let p = pressure.clamp(0.0, 1.0);
+        // Do not seed the pressure filter with a near-zero tablet touchdown sample
+        // (common on GTK4/Wayland before the first real pressure report arrives),
+        // or the filter drags down the start of a firm stroke.
+        let sp = if self.fp.prev_x.is_none() && p <= 0.01 {
+            p
+        } else {
+            self.fp.filter(p, dt).clamp(0.0, 1.0)
+        };
         (sx, sy, sp)
     }
 }
@@ -119,5 +133,35 @@ mod tests {
         }
         assert!((last.0 - 100.0).abs() < 0.3);
         assert!((last.1 - 50.0).abs() < 0.3);
+    }
+
+    #[test]
+    fn zero_touchdown_does_not_lag_first_real_pressure() {
+        let mut stab = StrokeStabilizer::new(10.0, 0.09);
+        let (_, _, p0) = stab.filter(0.0, 0.0, 0.0, 0);
+        assert_eq!(p0, 0.0);
+        assert!(!stab.has_pressure_seed());
+
+        let (_, _, p1) = stab.filter(2.0, 0.0, 0.9, 4);
+        assert!(stab.has_pressure_seed());
+        assert!(
+            (p1 - 0.9).abs() < 1e-6,
+            "first real pressure after zero touchdown must not lag, got {p1}"
+        );
+    }
+
+    #[test]
+    fn pressure_filter_tracks_rapid_ramp_responsively() {
+        let mut stab = StrokeStabilizer::new(10.0, 0.09);
+        let raw = [0.15, 0.45, 0.80, 0.90];
+        let mut out = Vec::new();
+        for (i, &p) in raw.iter().enumerate() {
+            let (_, _, fp) = stab.filter(i as f64 * 3.0, 0.0, p, i as u64 * 4);
+            out.push(fp);
+        }
+        assert!(
+            out[2] > 0.55 && out[3] > 0.78,
+            "pressure ramp lagged too far behind raw input: {out:?}"
+        );
     }
 }

@@ -1107,13 +1107,23 @@ impl AppState {
         let Some(active) = self.active_stroke.as_mut() else {
             return;
         };
+        let had_pressure_seed = active.stabilizer.has_pressure_seed();
         let (sx, sy, sp) = active
             .stabilizer
             .filter(world_pt.x, world_pt.y, pressure as f64, time_ms);
+        let sp = sp as f32;
+        if !had_pressure_seed && active.stabilizer.has_pressure_seed() {
+            // Backfill leading zero/near-zero touchdown samples with the first real pressure.
+            for pt in &mut active.points {
+                if pt.pressure <= 0.01 {
+                    pt.pressure = sp;
+                }
+            }
+        }
         active.points.push(StrokePoint {
             x: sx,
             y: sy,
-            pressure: sp as f32,
+            pressure: sp,
             tilt_x,
             tilt_y,
             time_ms,

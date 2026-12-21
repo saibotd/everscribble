@@ -288,11 +288,6 @@ pub fn build_stroke_outline(style: &StrokeStyle, raw_points: &[StrokePoint]) -> 
         }
         pts.push(p);
     }
-    if let Some(&last_raw) = raw_points.last()
-        && pts.last().map(|p| (p.x, p.y)) != Some((last_raw.x, last_raw.y))
-    {
-        pts.push(last_raw);
-    }
 
     if pts.len() == 1 {
         return build_dot_path(style, pts[0]);
@@ -391,17 +386,15 @@ fn build_round_nib_outline(style: &StrokeStyle, pts: &[StrokePoint]) -> BezPath 
     }
 
     let (taper_start, taper_end) = match style.tool {
-        // Real ink pens have a solid, rounded start and end rather than an artificial needle taper.
-        ToolKind::Pen => (0.0, 0.0),
-        ToolKind::Brush => (
-            (style.base_width * 2.2).min(total_len * 0.40),
-            (style.base_width * 3.6).min(total_len * 0.50),
-        ),
+        // Solid, rounded start and end driven by stylus pressure & velocity
+        // rather than an artificial distance taper that retroactively swells while drawing.
+        ToolKind::Pen | ToolKind::Brush => (0.0, 0.0),
         ToolKind::Calligraphy => unreachable!(),
     };
 
     let mut left_pts: Vec<Point> = Vec::with_capacity(pts.len());
     let mut right_pts: Vec<Point> = Vec::with_capacity(pts.len());
+    let mut radii: Vec<f64> = Vec::with_capacity(pts.len());
     let mut prev_dir = Vec2::new(1.0, 0.0);
 
     for i in 0..pts.len() {
@@ -415,6 +408,7 @@ fn build_round_nib_outline(style: &StrokeStyle, pts: &[StrokePoint]) -> BezPath 
             taper_start,
             taper_end,
         );
+        radii.push(radius);
 
         let offset_for = |normal: Vec2| -> Vec2 {
             match style.tool {
@@ -426,34 +420,44 @@ fn build_round_nib_outline(style: &StrokeStyle, pts: &[StrokePoint]) -> BezPath 
             }
         };
 
-        // On sharp bends (> ~56°, e.g. 90° corners), emit a crisp round nib join on
-        // the outer side and a tight crease on the inner side instead of collapsing
-        // the corner into a pinched bevel.
+        // On sharp bends (> ~56°, e.g. 90° corners) with real leg lengths, emit a
+        // crisp round nib join on the outer side and a tight crease on the inner side.
+        // Ignore sub-radius micro-jitter segments so heavy-pressure slow strokes never
+        // shoot normals out at wild angles.
         if i > 0 && i + 1 < pts.len() {
-            let v1 = normalize_or(curr - pts[i - 1].point(), prev_dir);
-            let v2 = normalize_or(pts[i + 1].point() - curr, v1);
-            if v1.dot(v2) < 0.55 {
-                let n1 = Vec2::new(-v1.y, v1.x);
-                let n2 = Vec2::new(-v2.y, v2.x);
-                let mid_n = normalize_or(n1 + n2, n2);
-                let cross = v1.x * v2.y - v1.y * v2.x;
-                if cross < 0.0 {
-                    left_pts.push(curr + offset_for(n1));
-                    left_pts.push(curr + offset_for(mid_n));
-                    left_pts.push(curr + offset_for(n2));
-                    right_pts.push(curr - offset_for(mid_n));
-                } else {
-                    left_pts.push(curr + offset_for(mid_n));
-                    right_pts.push(curr - offset_for(n1));
-                    right_pts.push(curr - offset_for(mid_n));
-                    right_pts.push(curr - offset_for(n2));
+            let seg1 = curr - pts[i - 1].point();
+            let seg2 = pts[i + 1].point() - curr;
+            let len1 = seg1.hypot();
+            let len2 = seg2.hypot();
+            let corner_min_len = (radius * 0.65).max(1.5);
+            if len1 >= corner_min_len && len2 >= corner_min_len {
+                let v1 = seg1 / len1;
+                let v2 = seg2 / len2;
+                if v1.dot(v2) < 0.55 {
+                    let n1 = Vec2::new(-v1.y, v1.x);
+                    let n2 = Vec2::new(-v2.y, v2.x);
+                    // For near-180° reversals where n1 + n2 cancels, sweep outward along v1.
+                    let mid_n = normalize_or(n1 + n2, v1);
+                    let cross = v1.x * v2.y - v1.y * v2.x;
+                    if cross < 0.0 {
+                        left_pts.push(curr + offset_for(n1));
+                        left_pts.push(curr + offset_for(mid_n));
+                        left_pts.push(curr + offset_for(n2));
+                        right_pts.push(curr - offset_for(mid_n));
+                    } else {
+                        left_pts.push(curr + offset_for(mid_n));
+                        right_pts.push(curr - offset_for(n1));
+                        right_pts.push(curr - offset_for(mid_n));
+                        right_pts.push(curr - offset_for(n2));
+                    }
+                    prev_dir = v2;
+                    continue;
                 }
-                prev_dir = v2;
-                continue;
             }
         }
 
-        let dir = smoothed_tangent(pts, i, prev_dir);
+        let tangent_span = (radius * 0.45).clamp(1.0, 4.0);
+        let dir = chord_tangent(pts, i, prev_dir, tangent_span);
         prev_dir = dir;
         let normal = Vec2::new(-dir.y, dir.x);
         let offset = offset_for(normal);
@@ -463,7 +467,8 @@ fn build_round_nib_outline(style: &StrokeStyle, pts: &[StrokePoint]) -> BezPath 
     }
 
     let mut contour: Vec<Point> = Vec::with_capacity(left_pts.len() + right_pts.len() + 12);
-    let start_dir = smoothed_tangent(pts, 0, Vec2::new(1.0, 0.0));
+    let start_span = (radii[0] * 0.5).clamp(1.0, 4.0);
+    let start_dir = chord_tangent(pts, 0, Vec2::new(1.0, 0.0), start_span);
     add_cap_arc(
         &mut contour,
         pts[0].point(),
@@ -474,7 +479,8 @@ fn build_round_nib_outline(style: &StrokeStyle, pts: &[StrokePoint]) -> BezPath 
     );
     contour.extend_from_slice(&left_pts);
     let last_pt = pts.len() - 1;
-    let end_dir = smoothed_tangent(pts, last_pt, prev_dir);
+    let end_span = (radii[last_pt] * 0.5).clamp(1.0, 4.0);
+    let end_dir = chord_tangent(pts, last_pt, prev_dir, end_span);
     add_cap_arc(
         &mut contour,
         pts[last_pt].point(),
@@ -616,8 +622,7 @@ fn compute_round_radius(
     let dist_from_end = (total_len - dist_from_start).max(0.0);
 
     let (start_min, end_min) = match style.tool {
-        ToolKind::Pen => (1.0, 1.0),
-        ToolKind::Brush => (0.10, 0.06),
+        ToolKind::Pen | ToolKind::Brush => (1.0, 1.0),
         ToolKind::Calligraphy => (0.4, 0.3),
     };
 
@@ -707,6 +712,35 @@ fn smoothed_tangent(pts: &[StrokePoint], i: usize, prev_dir: Vec2) -> Vec2 {
     } else {
         let v1 = normalize_or(curr - pts[i - 1].point(), prev_dir);
         let v2 = normalize_or(pts[i + 1].point() - curr, v1);
+        normalize_or(v1 + v2, v2)
+    }
+}
+
+/// Computes a noise-resistant tangent at `pts[i]` by looking backward and forward
+/// until the chord distance reaches at least `span`.
+fn chord_tangent(pts: &[StrokePoint], i: usize, prev_dir: Vec2, span: f64) -> Vec2 {
+    let curr = pts[i].point();
+    let span_sq = span * span;
+
+    let mut b = i;
+    while b > 0 && pts[b].point().distance_squared(curr) < span_sq {
+        b -= 1;
+    }
+    let mut f = i;
+    while f + 1 < pts.len() && pts[f].point().distance_squared(curr) < span_sq {
+        f += 1;
+    }
+
+    if b == i && f == i {
+        return prev_dir;
+    }
+    if b == i {
+        normalize_or(pts[f].point() - curr, prev_dir)
+    } else if f == i {
+        normalize_or(curr - pts[b].point(), prev_dir)
+    } else {
+        let v1 = normalize_or(curr - pts[b].point(), prev_dir);
+        let v2 = normalize_or(pts[f].point() - curr, v1);
         normalize_or(v1 + v2, v2)
     }
 }
@@ -945,6 +979,80 @@ mod tests {
         assert!(
             min_dist_to_corner < 3.0,
             "90-deg corner must stay crisp near (100, 0), closest outline point was {min_dist_to_corner}"
+        );
+    }
+
+    #[test]
+    fn brush_stroke_has_no_artificial_start_or_end_taper() {
+        let style = StrokeStyle::brush(Color::rgb(20, 20, 20), 16.0);
+        let pt = StrokePoint::new(0.0, 0.0, 0.65, 0);
+        let r_start = compute_round_radius(&style, &pt, 0.0, 0.0, 100.0, 0.0, 0.0);
+        let r_mid = compute_round_radius(&style, &pt, 0.0, 50.0, 100.0, 0.0, 0.0);
+        let r_end = compute_round_radius(&style, &pt, 0.0, 100.0, 100.0, 0.0, 0.0);
+        assert!(
+            (r_start - r_mid).abs() < 1e-6 && (r_end - r_mid).abs() < 1e-6,
+            "brush radius must not artificially taper at start/end: start={r_start}, mid={r_mid}, end={r_end}"
+        );
+
+        let short_outline = build_stroke_outline(
+            &style,
+            &[
+                StrokePoint::new(0.0, 0.0, 0.65, 0),
+                StrokePoint::new(20.0, 0.0, 0.65, 20),
+            ],
+        );
+        let long_outline = build_stroke_outline(
+            &style,
+            &[
+                StrokePoint::new(0.0, 0.0, 0.65, 0),
+                StrokePoint::new(20.0, 0.0, 0.65, 20),
+                StrokePoint::new(200.0, 0.0, 0.65, 200),
+            ],
+        );
+        let short_bbox = kurbo::Shape::bounding_box(&short_outline);
+        let long_bbox = kurbo::Shape::bounding_box(&long_outline);
+        assert!(
+            short_bbox.x0 < -5.0 && short_bbox.x1 > 25.0,
+            "brush caps must stay full-width and bow outward, got x0={}, x1={}",
+            short_bbox.x0,
+            short_bbox.x1
+        );
+        assert!(
+            (short_bbox.y0 - long_bbox.y0).abs() < 1.5 && (short_bbox.y1 - long_bbox.y1).abs() < 1.5,
+            "extending brush stroke must not retroactively fatten earlier segment: short=({}, {}), long=({}, {})",
+            short_bbox.y0,
+            short_bbox.y1,
+            long_bbox.y0,
+            long_bbox.y1
+        );
+    }
+
+    #[test]
+    fn heavy_pressure_jitter_does_not_spike_or_twist_outline() {
+        let style = StrokeStyle::brush(Color::rgb(20, 20, 20), 8.0);
+        // Simulate slow heavy-pressure motion with sub-radius micro-wiggles and a tiny lift-off twitch.
+        let mut pts = Vec::new();
+        for i in 0..30 {
+            let x = i as f64 * 0.6;
+            let y = if i % 2 == 0 { 0.25 } else { -0.25 };
+            pts.push(StrokePoint::new(x, y, 0.9, i * 8));
+        }
+        pts.push(StrokePoint::new(17.42, -0.35, 0.5, 248));
+
+        let outline = build_stroke_outline(&style, &pts);
+        let bbox = kurbo::Shape::bounding_box(&outline);
+        let max_expected_r = style.base_width * 0.5 * (0.12 + 1.48 * 0.9_f64.powf(1.15)) * 1.06;
+        assert!(
+            bbox.y0 >= -(max_expected_r + 0.6) && bbox.y1 <= max_expected_r + 0.6,
+            "heavy-pressure jitter must stay bounded around ±{max_expected_r:.2}, got y=({:.2}, {:.2})",
+            bbox.y0,
+            bbox.y1
+        );
+        assert!(
+            bbox.x0 >= -(max_expected_r + 0.6) && bbox.x1 <= 17.4 + max_expected_r + 0.6,
+            "end caps must not shoot out obliquely, got x=({:.2}, {:.2})",
+            bbox.x0,
+            bbox.x1
         );
     }
 }
